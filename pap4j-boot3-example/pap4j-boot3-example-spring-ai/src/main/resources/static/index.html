@@ -27,13 +27,19 @@
         .message { max-width: 80%; padding: 10px 14px; border-radius: 8px; font-size: 0.95rem; line-height: 1.5; }
         .message.user { align-self: flex-end; background-color: #4f46e5; color: white; white-space: pre-wrap; }
         .message.bot { align-self: flex-start; background-color: #f1f5f9; border: 1px solid #e2e8f0; }
-        .markdown-body { background-color: transparent !important; font-family: inherit !important; font-size: 0.95rem !important; }
+        /* 仅作用于回答区：不能直接写 .markdown-body，否则带 markdown-body 类的思考区（.think-body）也会被 !important 扇平 */
+        .message-content.markdown-body { background-color: transparent !important; font-family: inherit !important; font-size: 0.95rem !important; }
+        /* 根治 min-content 撑宽：不可断行片段（长代码行 / 超长 token / 长英文标识符）不再把消息盒子顶出视口 */
+        .chat-messages .markdown-body { overflow-wrap: anywhere; }
         .markdown-body p:last-child { margin-bottom: 0 !important; }
         .code-block-wrapper { margin: 8px 0; border-radius: 6px; overflow: hidden; background: #282c34; }
         .code-header { display: flex; justify-content: space-between; padding: 4px 8px; background: #21252b; color: #abb2bf; font-size: 0.75rem; }
         .copy-btn { background: transparent; border: 1px solid rgba(255,255,255,0.2); color: #abb2bf; font-size: 0.7rem; border-radius: 3px; cursor: pointer; }
         .code-block-wrapper pre { margin: 0 !important; padding: 10px !important; background: transparent !important; }
         .code-block-wrapper code { background: transparent !important; padding: 0 !important; }
+        /* 代码块改为软换行：github-markdown-css 的 .markdown-body pre code{word-wrap:normal} 特异性更高，
+           必须用 !important 才能盖住，否则长代码行仍会把消息盒子顶出视口 */
+        .code-block-wrapper pre, .code-block-wrapper pre code, .code-block-wrapper code { white-space: pre-wrap !important; overflow-wrap: anywhere !important; }
         .chat-input-area { padding: 12px 20px; border-top: 1px solid #e2e8f0; display: flex; gap: 12px; }
         #promptInput { flex: 1; padding: 10px 16px; border: 1px solid #e2e8f0; border-radius: 20px; outline: none; }
         #sendBtn { width: 38px; height: 38px; background-color: #4f46e5; color: white; border: none; border-radius: 50%; cursor: pointer; display: flex; justify-content: center; align-items: center; }
@@ -48,7 +54,7 @@
         .think-container summary::-webkit-details-marker { display: none; }
         .think-header { display: flex; align-items: center; gap: 8px; padding: 6px 10px; background: #f1f5f9; color: #475569; font-weight: 500; cursor: pointer; user-select: none; }
         .think-header:hover { background: #e2e8f0; }
-        .think-body { padding: 8px 12px; color: #64748b; line-height: 1.6; border-top: 1px dashed #e2e8f0; max-height: 300px; overflow-y: auto; overscroll-behavior: contain; font-family: ui-monospace, SFMono-Regular, monospace; background: #fafafa; }
+        .think-body { padding: 8px 12px; color: #64748b; line-height: 1.6; border-top: 1px dashed #e2e8f0; max-height: 300px; overflow-y: auto; overscroll-behavior: contain; font-family: ui-monospace, SFMono-Regular, monospace; font-size: 0.88rem; background: #fafafa; }
         .think-body p { margin: 2px 0 !important; }
         .think-spinner { display: inline-block; width: 12px; height: 12px; border: 2px solid #cbd5e1; border-top-color: #6366f1; border-radius: 50%; animation: spin 0.8s linear infinite; }
         @keyframes spin { to { transform: rotate(360deg); } }
@@ -319,7 +325,7 @@
             node.open = true;
             node.innerHTML = `
                 <summary class="think-header">
-                    <span>💭</span>
+                    <span class="think-icon">💭</span>
                     <span class="think-label"></span>
                     <span style="margin-left: auto; font-size: 0.75rem; color: #94a3b8;">点击展开/折叠</span>
                 </summary>
@@ -335,13 +341,23 @@
         return node;
     }
 
+    const ACTIVITY_LINE = /^>?\s*`?#\d+`?(\s|$)/;
+
+    function isActivityOnly(text) {
+        const lines = (text || '').split('\n').map(line => line.trim()).filter(Boolean);
+        return lines.length > 0 && lines.every(line => ACTIVITY_LINE.test(line));
+    }
+
     function updateThinkBlock(node, segment, index, isStreaming, seconds, state) {
         const body = node.querySelector('.think-body');
         const label = node.querySelector('.think-label');
+        const icon = node.querySelector('.think-icon');
         if (!body) return;
         if (label) {
+            const activityOnly = segment.closed && isActivityOnly(segment.text);
+            if (icon) icon.textContent = activityOnly ? '🔧' : '💭';
             label.textContent = segment.closed
-                ? `已完成思考 (用时 ${seconds} 秒)`
+                ? `${activityOnly ? '工具调用轨迹' : '已完成思考'} (用时 ${seconds} 秒)`
                 : `正在思考... (${seconds}s)`;
         }
         const sticky = state.follow[index] !== false;
