@@ -18,6 +18,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
@@ -28,9 +29,8 @@ import java.util.stream.Collectors;
 /**
  * 基于 {@link FileSearch} 的进程内文件检索智能体工具。
  * <p>
- * 工具集按「查找 / 读取 / 核验」三类职责收拢，避免语义重叠造成的选择成本：
+ * 工具集按「检索 / 读取 / 结构 / 核验」四类职责收拢，避免语义重叠造成的选择成本：
  * <ul>
- *   <li>{@code listDocs}：文档列表（按通配符过滤或列出目录树）</li>
  *   <li>{@code grepContent}：内容精确检索，返回文件 + 行号 + 命中行</li>
  *   <li>{@code readDoc}：正文读取（全文或行号切片）</li>
  *   <li>{@code getOutline}：标题大纲，低成本建立长文结构</li>
@@ -42,34 +42,56 @@ public class FileSearchTool implements AgentTool {
 
     private static final Logger log = LoggerFactory.getLogger(FileSearchTool.class);
 
-    /** 单次路径查找最大放行文件数，防止塞爆提示词上下文 */
-    private static final long MAX_FIND_FILES_LINES = 20;
-
-    /** 单次内容检索最大放行匹配行数 */
+    /**
+     * 单次内容检索最大放行匹配行数（多关键词共享的总预算）
+     */
     private static final long MAX_GREP_LINES = 30;
 
-    /** 命中行前后上下文行数 */
-    private static final int CONTEXT_LINES = 1;
+    /**
+     * 单次内容检索允许的关键词个数上限
+     */
+    private static final int MAX_GREP_KEYWORDS = 5;
 
-    /** 单次整文档读取最大字符数，防止把一篇长文塞爆上下文 */
+    /**
+     * 单个关键词的最大放行行数，避免泛词吃光全局行预算
+     */
+    private static final int MAX_LINES_PER_KEYWORD = 6;
+
+    /**
+     * 命中行前后上下文行数。
+     * <p>取 0：配额按「返回行数」计，命中行 ±1 行会连空行、标题一起占配额
+     * （6 行配额只剩 2~3 条真命中），因此只返回命中行本身。
+     */
+    private static final int CONTEXT_LINES = 0;
+
+    /**
+     * 单次整文档读取最大字符数，防止把一篇长文塞爆上下文
+     */
     private static final int MAX_READ_CHARS = 12_000;
 
-    /** 单次切片读取最大放行行数，防止大范围读取塞爆提示词上下文 */
+    /**
+     * 单次切片读取最大放行行数，防止大范围读取塞爆提示词上下文
+     */
     private static final int MAX_READ_LINES = 200;
 
-    /** 单次目录树遍历最大放行条目数 */
-    private static final int MAX_LIST_DIR_ENTRIES = 60;
-
-    /** 单次大纲最大标题条数 */
+    /**
+     * 单次大纲最大标题条数
+     */
     private static final int MAX_OUTLINE_ITEMS = 60;
 
-    /** 原文引用核验最小归一化有效字符数，防止单字/单词糊弄过关 */
+    /**
+     * 原文引用核验最小归一化有效字符数，防止单字/单词糊弄过关
+     */
     private static final int MIN_QUOTE_NORMALIZED_LENGTH = 8;
 
-    /** 原文引用核验最大连续「整批未通过」次数（超限触发熔断降级，防死循环） */
+    /**
+     * 原文引用核验最大连续「整批未通过」次数（超限触发熔断降级，防死循环）
+     */
     private static final int MAX_QUOTE_FAIL_ATTEMPTS = 2;
 
-    /** 尾帧展示单条原文摘录的最大预览字符数 */
+    /**
+     * 尾帧展示单条原文摘录的最大预览字符数
+     */
     private static final int MAX_QUOTE_PREVIEW_CHARS = 80;
 
     private final Path sandboxRoot;
@@ -78,7 +100,7 @@ public class FileSearchTool implements AgentTool {
     /**
      * 构造文件检索工具，自适应探测沙箱根目录并注入领域术语词典服务。
      *
-     * @param configuredRoot 用户自定义配置的根路径，若为空则自适应定位默认知识库路径
+     * @param configuredRoot  用户自定义配置的根路径，若为空则自适应定位默认知识库路径
      * @param glossaryService 领域术语词典服务，用于同义词膨胀与专有函数映射
      */
     public FileSearchTool(@Value("${ai.search.sandbox-root:}") String configuredRoot,
@@ -115,7 +137,7 @@ public class FileSearchTool implements AgentTool {
             }
             // 累计序号：本节会话第几次工具动作，包裹后插入轨迹行首
             int callNo = ctx.hasKey(AgentTool.TOOL_CALL_COUNTER_KEY)
-                    && ctx.get(AgentTool.TOOL_CALL_COUNTER_KEY) instanceof AtomicInteger counter
+                         && ctx.get(AgentTool.TOOL_CALL_COUNTER_KEY) instanceof AtomicInteger counter
                     ? counter.incrementAndGet() : 0;
             sink.tryEmitNext(callNo > 0
                     ? text.replaceFirst("^(\\s*>\\s*)", "$1`#" + callNo + "` ")
@@ -127,54 +149,92 @@ public class FileSearchTool implements AgentTool {
 
 
     /**
-     * 工具：按关键词或专有名词在文档内容中进行精确检索（Grep）。
+     * 工具：一次检索 1~5 个关键词/专有名词，返回「未命中清单」+「命中文件、行号、内容」。
+     * <p>
+     * 合并多个词的原因：模型确认「某能力是否存在」时，原先只能串行试探（一次一个词 = 一轮 LLM 往返，
+     * 全部空手还要多跑 3~5 轮）。一次调用把未命中以清单形式返回，可当场终止探测链。
+     * <p>
+     * 内部逐词调用 {@link FileSearch#grep}，而不是多词一次 OR：逐词隔离才能准确归属「哪个词命中 /
+     * 哪个词未命中」，且每个词独立配额，避免泛词（如 {@code LIST}）吃光全局行预算。
+     * 知识库规模很小，多扫几遍的 I/O 可忽略，真正省下的是 LLM 往返轮次。
      *
-     * @param keyword 待检索的关键词或代码符号
-     * @return 包含文件相对路径、行号及命中内容的代码文本片段
+     * @param keywords 1~5 个关键词，用 {@code |} 分隔（单个词直接传），例如 {@code LIST_MAP|lambda|LENGTH}
+     * @return 「未命中清单」+「按文件归组的命中行」
      */
-    @Tool(name = "FileSearchTool-grepContent", description = "在知识库文件中按关键词或专有名词精确搜索内容，返回命中的文件、行号以及对应代码片段")
+    @Tool(name = "FileSearchTool-grepContent", description = "在知识库中精确检索 1~5 个关键词/专有名词，一次性返回【未命中清单】和【命中文件、行号、内容】。多个同类词（如 LIST_MAP|lambda|LENGTH）请合并成一次调用，不要逐个试探。")
     public String grepContent(
-            @ToolParam(description = "要搜索的专有名词、函数名或关键词，例如：TREE_FLATTEN、ISBLANK") String keyword) {
-        if (keyword == null || keyword.isBlank()) {
+            @ToolParam(description = "1~5 个关键词，用 | 分隔，例如 TREE_FLATTEN|LIST_JOIN；单个词直接传") String keywords) {
+        List<String> words = new ArrayList<>();
+        for (String raw : keywords == null ? new String[0] : keywords.split("[|,;，；、\\s]+")) {
+            String word = raw.trim();
+            // 单字符关键词噪声太大；忽略大小写去重；超过上限直接丢弃
+            if (word.length() >= 2 && words.size() < MAX_GREP_KEYWORDS
+                && words.stream().noneMatch(word::equalsIgnoreCase)) {
+                words.add(word);
+            }
+        }
+        if (words.isEmpty()) {
             emitActivity("> ❌ **[检索失败]** 关键词为空\n\n");
-            return "错误：检索关键词不能为空";
+            return "错误：检索关键词不能为空（请传 1~5 个关键词，多个词用 | 分隔）";
         }
+        emitActivity("\n> 🔎 **[智能体内容精确检索]** 检索关键词: "
+                     + words.stream().map(w -> "`" + w + "`").collect(Collectors.joining(" / ")) + "\n");
 
-        String mapped = glossaryService.expand(keyword);
-        boolean isMapped = !mapped.equalsIgnoreCase(keyword.trim());
-        String[] searchWords = isMapped ? new String[]{keyword, mapped} : new String[]{keyword};
-        emitActivity(isMapped ? "\n> 💡 **[术语关联]** `" + keyword + "` -> `" + mapped + "`\n" : "\n> 🔎 **[智能体内容精确检索]** 检索关键词: `" + keyword + "`\n");
+        List<String> misses = new ArrayList<>();
+        Set<String> seenLines = new HashSet<>();
+        StringBuilder hits = new StringBuilder();
+        long budget = MAX_GREP_LINES;
 
-        try {
-            FileSearch.SearchOptions options = FileSearch.SearchOptions.ofKeywords(searchWords)
-                    .withCaseSensitive(false)
-                    .withContextLines(CONTEXT_LINES)
-                    .withMaxLines(MAX_GREP_LINES);
-
-            List<FileSearch.FileMatch> matches = FileSearch.grep(sandboxRoot, options);
-            if (matches.isEmpty()) {
-                emitActivity("> ⚠️ **[检索反馈]** 未在文档中检索到关键词: `" + keyword + "`\n\n");
-                return "未在文档中检索到关键词: " + keyword + (isMapped ? " (已自动关联: " + mapped + ")" : "");
+        for (String word : words) {
+            String mapped = glossaryService.expand(word);
+            boolean isMapped = !mapped.equalsIgnoreCase(word);
+            long quota = Math.min(MAX_LINES_PER_KEYWORD, budget);
+            if (quota <= 0) {
+                break;
             }
-
-            emitActivity("> 📄 **[检索反馈]** 命中 " + matches.size() + " 篇文档，准备提取匹配行\n\n");
-            StringBuilder sb = new StringBuilder();
-            if (isMapped) {
-                sb.append("【术语关联注入】：'").append(keyword).append("' 对应标准专有名词为: ").append(mapped).append("\n\n");
-            }
-            for (FileSearch.FileMatch fileMatch : matches) {
-                String relative = sandboxRoot.relativize(fileMatch.file()).toString().replace('\\', '/');
-                sb.append("### 文件: ").append(relative).append("\n");
-                for (FileSearch.LineMatch line : fileMatch.lines()) {
-                    sb.append("L").append(line.lineNumber()).append(": ").append(line.text()).append("\n");
+            try {
+                List<FileSearch.FileMatch> matches = FileSearch.grep(sandboxRoot,
+                        FileSearch.SearchOptions.ofKeywords(isMapped ? new String[]{word, mapped} : new String[]{word})
+                                .withCaseSensitive(false)
+                                .withContextLines(CONTEXT_LINES)
+                                .withMaxLines(quota));
+                StringBuilder block = new StringBuilder();
+                int matched = 0;
+                int added = 0;
+                for (FileSearch.FileMatch fileMatch : matches) {
+                    String relative = sandboxRoot.relativize(fileMatch.file()).toString().replace('\\', '/');
+                    StringBuilder fileBlock = new StringBuilder();
+                    for (FileSearch.LineMatch line : fileMatch.lines()) {
+                        matched++;
+                        // 同一行可能被多个关键词命中，跨词去重，避免重复输出、重复占预算
+                        if (!seenLines.add(relative + "#" + line.lineNumber())) {
+                            continue;
+                        }
+                        fileBlock.append("L").append(line.lineNumber()).append(": ").append(line.text()).append("\n");
+                        added++;
+                    }
+                    if (fileBlock.length() > 0) {
+                        block.append("### 文件: ").append(relative).append("\n").append(fileBlock).append("\n");
+                    }
                 }
-                sb.append("\n");
+                if (matched == 0) {
+                    misses.add(word + (isMapped ? "（含关联词 " + mapped + "）" : ""));
+                } else {
+                    hits.append(block);
+                    budget -= added;
+                }
+            } catch (IOException e) {
+                log.error("[FileSearchTool] 内容检索失败, keyword: {}", word, e);
+                misses.add(word + "（检索异常）");
             }
-            return sb.toString();
-        } catch (IOException e) {
-            log.error("[FileSearchTool] 内容检索失败, keyword: {}", keyword, e);
-            return "检索异常: " + e.getMessage();
         }
+
+        emitActivity("> 📄 **[检索反馈]** 命中 " + (words.size() - misses.size()) + "/" + words.size()
+                     + " 个关键词，未命中 " + misses.size() + " 个\n\n");
+        return "### 未命中（" + misses.size() + " 个）\n"
+               + (misses.isEmpty() ? "（无，本次检索的关键词均有命中）"
+                : misses.stream().map(m -> "- " + m).collect(Collectors.joining("\n")))
+               + "\n\n" + hits;
     }
 
     /**
@@ -183,9 +243,9 @@ public class FileSearchTool implements AgentTool {
      * 合并了原有「全文读取」与「行区间读取」两种能力，模型无需在两者间做选择：
      * 只传 path 读全文；传 startLine/endLine 则切片读取。
      *
-     * @param path 相对于知识库根目录的文档路径，例如 {@code function_tree_flatten.md}
+     * @param path      相对于知识库根目录的文档路径，例如 {@code function_tree_flatten.md}
      * @param startLine 起始行号（从 1 开始，包含）；为空则从首行开始
-     * @param endLine 结束行号（包含）；为空则读取到末尾
+     * @param endLine   结束行号（包含）；为空则读取到末尾
      * @return 文档正文或指定行区间的片段；越界、不存在或过大时返回可预期的错误文本
      */
     @Tool(name = "FileSearchTool-readDoc", description = "读取知识库文档正文。只传 path 读全文；传 startLine/endLine 读指定行号区间（推荐先用 grepContent 拿到行号再切片，避免长文塞爆上下文）。")
@@ -195,7 +255,7 @@ public class FileSearchTool implements AgentTool {
             @ToolParam(description = "结束行号（包含）；省略则读到末尾") Integer endLine) {
         boolean sliced = startLine != null || endLine != null;
         emitActivity("\n> 📖 **[智能体文档阅读]** 阅读文档: `" + path + "`"
-                + (sliced ? " (L" + startLine + "-" + endLine + ")" : " (全文)") + "\n");
+                     + (sliced ? " (L" + startLine + "-" + endLine + ")" : " (全文)") + "\n");
         if (path == null || path.isBlank()) {
             emitActivity("> ❌ **[读取失败]** 路径为空\n\n");
             return "错误：文档路径不能为空";
@@ -209,16 +269,17 @@ public class FileSearchTool implements AgentTool {
             }
             if (!Files.isRegularFile(target)) {
                 emitActivity("> ⚠️ **[读取反馈]** 文档不存在: `" + path + "`\n\n");
-                return "未找到文档: " + path + "，请先调用 FileSearchTool-listDocs 确认路径";
+                return "未找到文档: " + path + "，请先调用 FileSearchTool-grepContent 检索确认路径";
             }
 
             String relative = sandboxRoot.relativize(target).toString().replace('\\', '/');
             if (!sliced) {
-                String text = Files.readString(target, StandardCharsets.UTF_8);
+                FileSearch.LineSlice slice = FileSearch.readLines(target, 1, Integer.MAX_VALUE, MAX_READ_CHARS);
+                String text = String.join("\n", slice.lines());
                 emitActivity("> 📄 **[读取反馈]** 成功载入正文 (" + text.length() + " 字符)\n\n");
-                if (text.length() > MAX_READ_CHARS) {
-                    text = text.substring(0, MAX_READ_CHARS)
-                            + "\n...(文档过长已截断，剩余内容请指定 startLine/endLine 切片读取，或使用 FileSearchTool-grepContent 按需检索)";
+                if (slice.truncatedByChars()) {
+                    text = text
+                           + "\n...(文档过长已截断，剩余内容请指定 startLine/endLine 切片读取，或使用 FileSearchTool-grepContent 按需检索)";
                 }
                 return "### 文件: " + relative + "\n" + text;
             }
@@ -242,7 +303,7 @@ public class FileSearchTool implements AgentTool {
             emitActivity("> 📄 **[切片反馈]** 成功切片读取 " + slice.lines().size() + " 行内容\n\n");
             StringBuilder sb = new StringBuilder();
             sb.append("### 文件: ").append(relative).append(" (L").append(slice.startLine()).append("-L")
-              .append(slice.endLine()).append(" / 共 ").append(slice.totalLines()).append(" 行)\n");
+                    .append(slice.endLine()).append(" / 共 ").append(slice.totalLines()).append(" 行)\n");
             for (int i = 0; i < slice.lines().size(); i++) {
                 sb.append("L").append(slice.startLine() + i).append(": ").append(slice.lines().get(i)).append("\n");
             }
@@ -255,104 +316,6 @@ public class FileSearchTool implements AgentTool {
             emitActivity("> ❌ **[读取异常]** " + e.getMessage() + "\n\n");
             return "读取异常: " + e.getMessage();
         }
-    }
-
-    /**
-     * 工具：列出知识库文档（路径查找与目录浏览合一）。
-     * <p>
-     * 合并了原有「按通配符找文件」与「列目录树」两种能力，消除模型在两者间的选择成本：
-     * 传 pattern 时按通配符匹配文件名；不传 pattern 时列出目录树；两者都传则在指定目录下过滤。
-     *
-     * @param path 目录相对路径，可为空（代表根目录）或 "."
-     * @param pattern 文件名通配符，如 {@code *.md}、{@code *tree*}
-     * @param maxDepth 目录递归深度，仅在未传 pattern 时生效，默认 2，最大 3
-     * @return 匹配的文件相对路径列表，或格式化的目录树
-     */
-    @Tool(name = "FileSearchTool-listDocs", description = "列出知识库文档：传 pattern 按通配符过滤文件名（如 *.md、*tree*），不传 pattern 则列出目录树全貌。查找或浏览文档时统一调用本工具。")
-    public String listDocs(
-            @ToolParam(description = "目录相对路径，根目录传空字符串或 '.'；可省略") String path,
-            @ToolParam(description = "文件名通配符，如 *.md、*tree*；省略则列出目录树") String pattern,
-            @ToolParam(description = "目录递归深度，默认 2，最大 3；仅在省略 pattern 时生效") Integer maxDepth) {
-        boolean byPattern = pattern != null && !pattern.isBlank();
-        String scope = (path == null || path.isBlank() || ".".equals(path.trim())) ? "/" : path.trim();
-        emitActivity(byPattern
-                ? "\n> 🔍 **[智能体文档列表]** 按模式过滤: `" + pattern + "` (范围: " + scope + ")\n"
-                : "\n> 📁 **[智能体文档列表]** 目录: `" + scope + "` (深度: " + maxDepth + ")\n");
-        try {
-            if (!byPattern) {
-                return listDirectory(path, maxDepth);
-            }
-            FileSearch.SearchOptions options = FileSearch.SearchOptions.ofKeywords("")
-                    .withIncludeGlobs(Set.of(pattern.trim()))
-                    .withMaxLines(MAX_FIND_FILES_LINES);
-            Path root = (path == null || path.isBlank() || ".".equals(path.trim()))
-                    ? sandboxRoot
-                    : sandboxRoot.resolve(path.trim()).normalize();
-            if (!root.startsWith(sandboxRoot)) {
-                emitActivity("> ❌ **[安全拦截]** 路径越界沙箱\n\n");
-                return "错误：路径越界，仅允许访问知识库目录内的文档";
-            }
-            List<Path> matchedPaths = FileSearch.findFiles(root, options);
-            if (matchedPaths.isEmpty()) {
-                emitActivity("> ⚠️ **[列表反馈]** 未找到匹配的文件: `" + pattern + "`\n\n");
-                return "未找到匹配的文件: " + pattern;
-            }
-            emitActivity("> 📄 **[列表反馈]** 匹配到 " + matchedPaths.size() + " 个相关文档\n\n");
-            return matchedPaths.stream()
-                    .map(p -> sandboxRoot.relativize(p).toString().replace('\\', '/'))
-                    .collect(Collectors.joining("\n"));
-        } catch (IOException e) {
-            log.error("[FileSearchTool] 文档列表失败, path: {}, pattern: {}", path, pattern, e);
-            return "列表异常: " + e.getMessage();
-        }
-    }
-
-    /**
-     * 列出指定目录下的文件与子目录树（{@link #listDocs} 的低层实现）。
-     *
-     * @param path 目录相对路径，根目录传空字符串或 "."
-     * @param maxDepth 递归深度，默认 2，最大 3
-     * @return 格式化后的树状层级列表
-     * @throws IOException 遍历异常
-     */
-    private String listDirectory(String path, Integer maxDepth) throws IOException {
-        Path target = (path == null || path.isBlank() || ".".equals(path.trim()))
-                ? sandboxRoot
-                : sandboxRoot.resolve(path.trim()).normalize();
-        if (!target.startsWith(sandboxRoot)) {
-            emitActivity("> ❌ **[安全拦截]** 路径越界沙箱\n\n");
-            return "错误：路径越界，仅允许访问知识库沙箱目录";
-        }
-        if (!Files.exists(target)) {
-            emitActivity("> ⚠️ **[列表反馈]** 目录不存在\n\n");
-            return "目录不存在: " + path;
-        }
-        if (!Files.isDirectory(target)) {
-            emitActivity("> ⚠️ **[列表反馈]** 目标不是目录\n\n");
-            return "指定路径不是目录: " + path + "，如需读取文件请调用 FileSearchTool-readDoc";
-        }
-
-        int depth = (maxDepth == null || maxDepth <= 0) ? 2 : Math.min(maxDepth, 3);
-        List<FileSearch.DirEntry> entries = FileSearch.listDirTree(target, depth, MAX_LIST_DIR_ENTRIES);
-
-        if (entries.isEmpty()) {
-            emitActivity("> 📄 **[列表反馈]** 目录为空\n\n");
-            return "目录为空: " + (target.equals(sandboxRoot) ? "/" : sandboxRoot.relativize(target).toString().replace('\\', '/'));
-        }
-
-        emitActivity("> 📄 **[列表反馈]** 发现 " + entries.size() + " 个文件/子目录项\n\n");
-        StringBuilder sb = new StringBuilder();
-        String rootLabel = target.equals(sandboxRoot) ? "/" : sandboxRoot.relativize(target).toString().replace('\\', '/');
-        sb.append("### 目录树: ").append(rootLabel).append("\n");
-        for (FileSearch.DirEntry entry : entries) {
-            String indent = "  ".repeat(Math.max(0, entry.depth() - 1));
-            if (entry.isDirectory()) {
-                sb.append(indent).append("📁 ").append(entry.name()).append("/\n");
-            } else {
-                sb.append(indent).append("📄 ").append(entry.name()).append("\n");
-            }
-        }
-        return sb.toString();
     }
 
     /**
@@ -378,7 +341,7 @@ public class FileSearchTool implements AgentTool {
             }
             if (!Files.isRegularFile(target)) {
                 emitActivity("> ⚠️ **[提取反馈]** 文档不存在: `" + path + "`\n\n");
-                return "未找到文档: " + path + "，请先调用 FileSearchTool-listDocs 确认路径";
+                return "未找到文档: " + path + "，请先调用 FileSearchTool-grepContent 检索确认路径";
             }
 
             List<FileSearch.MarkdownHeading> headings = FileSearch.extractMarkdownOutline(target, MAX_OUTLINE_ITEMS);
@@ -444,7 +407,7 @@ public class FileSearchTool implements AgentTool {
             } else if (ledger.incrementAndGetFailCount() > MAX_QUOTE_FAIL_ATTEMPTS) {
                 emitActivity("> ⚠️ **[原文校验熔断]** 连续整批核验未通过达上限，终止重试并要求如实拒答\n\n");
                 return "【核验终止】原文连续核验未通过，请停止调用工具并直接回复用户："
-                        + "【知识库中未找到可核验的原文依据】，绝不可凭空作答。";
+                       + "【知识库中未找到可核验的原文依据】，绝不可凭空作答。";
             }
         }
 
@@ -464,14 +427,14 @@ public class FileSearchTool implements AgentTool {
     /**
      * 核验单条引用。此处不做熔断计数，熔断由批次级统一处理。
      *
-     * @param item 待核验引用
-     * @param index 该条在本批中的序号（从 1 开始），用于结果展示
+     * @param item   待核验引用
+     * @param index  该条在本批中的序号（从 1 开始），用于结果展示
      * @param ledger 当前请求的证据账本
      * @return 单条核验结果
      */
     private VerifyOutcome verifySingle(EvidenceItem item, int index, EvidenceLedger ledger) {
         if (item == null || item.path() == null || item.path().isBlank()
-                || item.quote() == null || item.quote().isBlank()) {
+            || item.quote() == null || item.quote().isBlank()) {
             emitActivity("> ❌ **[核验失败]** 第 " + index + " 条 path 或 quote 为空\n\n");
             return new VerifyOutcome(false, "第 " + index + " 条：path 与 quote 均不能为空。");
         }
@@ -486,14 +449,14 @@ public class FileSearchTool implements AgentTool {
         if (!Files.isRegularFile(target)) {
             emitActivity("> ❌ **[核验失败]** 第 " + index + " 条文档不存在: `" + relativePath + "`\n\n");
             return new VerifyOutcome(false, "第 " + index + " 条：未找到文档 " + relativePath
-                    + "，请先调用 FileSearchTool-listDocs 确认真实路径。");
+                                            + "，请先调用 FileSearchTool-grepContent 检索确认真实路径。");
         }
 
         String normalizedQuote = normalizeForMatch(item.quote());
         if (normalizedQuote.length() < MIN_QUOTE_NORMALIZED_LENGTH) {
             emitActivity("> ❌ **[核验失败]** 第 " + index + " 条有效字符过少\n\n");
             return new VerifyOutcome(false, "第 " + index + " 条：原文片段有效字符不足 "
-                    + MIN_QUOTE_NORMALIZED_LENGTH + " 个，请摘录包含完整业务结论或语法定义的原文整句。");
+                                            + MIN_QUOTE_NORMALIZED_LENGTH + " 个，请摘录包含完整业务结论或语法定义的原文整句。");
         }
 
         return verifyQuoteInFile(target, relativePath, item.quote().trim(), normalizedQuote, index, ledger);
@@ -502,12 +465,12 @@ public class FileSearchTool implements AgentTool {
     /**
      * 在目标文件中执行归一化子串硬匹配。
      *
-     * @param target 目标文档路径
-     * @param relativePath 相对知识库根目录的路径
-     * @param rawQuote 原始引用文本
+     * @param target          目标文档路径
+     * @param relativePath    相对知识库根目录的路径
+     * @param rawQuote        原始引用文本
      * @param normalizedQuote 归一化后的引用文本
-     * @param index 本批序号
-     * @param ledger 证据账本
+     * @param index           本批序号
+     * @param ledger          证据账本
      * @return 单条核验结果
      */
     private VerifyOutcome verifyQuoteInFile(Path target, String relativePath, String rawQuote,
@@ -518,15 +481,15 @@ public class FileSearchTool implements AgentTool {
             if (citation == null) {
                 emitActivity("> ❌ **[原文校验打回]** 第 " + index + " 条片段在 `" + relativePath + "` 中不存在\n\n");
                 return new VerifyOutcome(false, "第 " + index + " 条：你提交的原文片段在 " + relativePath
-                        + " 中不存在（可能被改写或跨段拼接），请重新调用 FileSearchTool-readDoc 核对后逐字复制，严禁编造！");
+                                                + " 中不存在（可能被改写或跨段拼接），请重新调用 FileSearchTool-readDoc 核对后逐字复制，严禁编造！");
             }
             if (ledger != null) {
                 ledger.add(citation);
             }
             emitActivity("> ✅ **[原文硬校验通过]** `[" + citation.refId() + "]` `" + relativePath
-                    + "` (L" + citation.startLine() + "-L" + citation.endLine() + ")\n\n");
+                         + "` (L" + citation.startLine() + "-L" + citation.endLine() + ")\n\n");
             return new VerifyOutcome(true, "第 " + index + " 条：通过 [" + citation.refId() + "] " + relativePath
-                    + " (L" + citation.startLine() + "-L" + citation.endLine() + ")");
+                                           + " (L" + citation.startLine() + "-L" + citation.endLine() + ")");
         } catch (IOException e) {
             log.error("[FileSearchTool] 原文引用核验读盘异常, path: {}", relativePath, e);
             return new VerifyOutcome(false, "第 " + index + " 条：读取文档失败 - " + e.getMessage());
@@ -536,7 +499,7 @@ public class FileSearchTool implements AgentTool {
     /**
      * 单条引用的核验结果。
      *
-     * @param passed 是否通过
+     * @param passed  是否通过
      * @param message 面向模型的结论文本
      */
     private record VerifyOutcome(boolean passed, String message) {
@@ -545,7 +508,7 @@ public class FileSearchTool implements AgentTool {
     /**
      * 待核验的单条原文引用。
      *
-     * @param path 文档相对路径，例如 {@code function_tree_flatten.md}
+     * @param path  文档相对路径，例如 {@code function_tree_flatten.md}
      * @param quote 从文档中逐字原样复制的原文关键句或代码片段
      */
     public record EvidenceItem(
@@ -631,13 +594,14 @@ public class FileSearchTool implements AgentTool {
     /**
      * 核验通过的单条原文引用凭证。
      *
-     * @param refId 引用编号（如 {@code Ref-1}）
-     * @param relativePath 文档相对路径（如 {@code function_div2.md}）
-     * @param startLine 命中的起始行号（从 1 开始）
-     * @param endLine 命中的结束行号（包含）
+     * @param refId         引用编号（如 {@code Ref-1}）
+     * @param relativePath  文档相对路径（如 {@code function_div2.md}）
+     * @param startLine     命中的起始行号（从 1 开始）
+     * @param endLine       命中的结束行号（包含）
      * @param verbatimQuote 模型提交并核验通过的原文摘录
      */
-    public record VerifiedCitation(String refId, String relativePath, int startLine, int endLine, String verbatimQuote) {
+    public record VerifiedCitation(String refId, String relativePath, int startLine, int endLine,
+                                   String verbatimQuote) {
     }
 
     /**
