@@ -48,6 +48,7 @@ public record AiProperties(
      * @param model
      * @param temperature
      * @param onnx
+     * @param tokenMonitor
      */
     public record ModelConfig(
             String provider,

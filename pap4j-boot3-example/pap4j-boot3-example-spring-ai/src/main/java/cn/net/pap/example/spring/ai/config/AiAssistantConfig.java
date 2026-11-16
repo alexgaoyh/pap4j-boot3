@@ -50,6 +50,11 @@ public class AiAssistantConfig {
 
     private final org.elasticsearch.client.RestClient elasticsearchRestClient;
 
+    /**
+     * 构造函数：绑定 AI 配置，Elasticsearch 存储模式下提前建好共享 RestClient。
+     *
+     * @param aiProperties AI 模块配置
+     */
     public AiAssistantConfig(AiProperties aiProperties) {
         this.aiProperties = aiProperties;
         this.elasticsearchRestClient = "elasticsearch".equalsIgnoreCase(aiProperties.knowledge().storeType())
@@ -389,9 +394,6 @@ public class AiAssistantConfig {
                             .model(modelName)
                             .temperature(temperature)
                             .streamUsage(monitor) // 流式响应末尾下发 usage
-                            // 仅 deepseek 系模型注入 thinking 私有字段，其它 OpenAI 兼容服务（通义 / vLLM / one-api）保持请求体干净
-                            .extraBody(modelName != null && modelName.toLowerCase(java.util.Locale.ROOT).contains("deepseek")
-                                    ? Map.of("thinking", Map.of("type", "enabled")) : Map.of())
                             .build())
                     .retryTemplate(createNoRetryTemplate()) // 禁用自动重试
                     .build();

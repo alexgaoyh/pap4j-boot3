@@ -1,5 +1,6 @@
 package cn.net.pap.example.spring.ai.controller;
 
+import cn.net.pap.example.spring.ai.config.AiProperties;
 import cn.net.pap.example.spring.ai.monitor.TokenMonitorOpenAiApi;
 import cn.net.pap.example.spring.ai.tool.AgentTool;
 import cn.net.pap.example.spring.ai.tool.FileSearchTool;
@@ -69,6 +70,7 @@ public class AiController {
     private final VectorStore emojiVectorStore;
     private final ObjectMapper objectMapper;
     private final String defaultPersona;
+    private final AiProperties aiProperties;
 
     /**
      * 构造 AI 控制器，注入对话客户端、聊天记忆与向量库等依赖。
@@ -80,6 +82,7 @@ public class AiController {
      * @param knowledgeVectorStore 知识库向量存储
      * @param emojiVectorStore Emoji 向量存储
      * @param objectMapper JSON 序列化器
+     * @param aiProperties AI 模块配置（用于判定主模型是否认 thinking 私有字段）
      * @param defaultPersona 默认人设
      */
     public AiController(@Qualifier("customChatClient") ChatClient customChatClient,
@@ -89,6 +92,7 @@ public class AiController {
                         @Qualifier("knowledgeVectorStore") VectorStore knowledgeVectorStore,
                         @Qualifier("emojiVectorStore") VectorStore emojiVectorStore,
                         ObjectMapper objectMapper,
+                        AiProperties aiProperties,
                         @Value("${ai.assistant.persona:Java 开发架构师}") String defaultPersona) {
         this.chatClient = customChatClient;
         this.agentChatClient = agentChatClient;
@@ -98,6 +102,7 @@ public class AiController {
         this.emojiVectorStore = emojiVectorStore;
         this.objectMapper = objectMapper;
         this.defaultPersona = defaultPersona;
+        this.aiProperties = aiProperties;
     }
 
     /**
@@ -185,9 +190,15 @@ public class AiController {
                 return act;
             });
 
+            String model = aiProperties.mainLlm() != null ? aiProperties.mainLlm().model() : null;
             Flux<String> llmFlux = agentChatClient.prompt()
                     .system(renderedSystemPrompt)
                     .user(request.prompt())
+                    .options(org.springframework.ai.openai.OpenAiChatOptions.builder()
+                            .extraBody(model != null && model.toLowerCase(java.util.Locale.ROOT).contains("deepseek")
+                                    ? Map.of("thinking", Map.of("type", Boolean.FALSE.equals(request.thinking()) ? "disabled" : "enabled"))
+                                    : Map.of())
+                            .build())
                     .advisors(a -> a.param(ChatMemory.CONVERSATION_ID, chatId))
                     .stream()
                     .chatResponse()
@@ -521,10 +532,12 @@ public class AiController {
      * 对话请求 DTO
      * @param prompt 用户提问内容
      * @param chatId 会话 ID（用于多轮记忆）
+     * @param thinking 是否开启深度思考（不传则沿用模型默认）
      */
     public record ChatRequest(
             @Schema(description = "用户提问内容") String prompt,
-            @Schema(description = "会话 ID（用于多轮记忆）") String chatId) {}
+            @Schema(description = "会话 ID（用于多轮记忆）") String chatId,
+            @Schema(description = "是否开启深度思考（不传则沿用模型默认）") Boolean thinking) {}
 
     /**
      * 从文档列表中提取所有 markdown 跨文件链接的显示文本。

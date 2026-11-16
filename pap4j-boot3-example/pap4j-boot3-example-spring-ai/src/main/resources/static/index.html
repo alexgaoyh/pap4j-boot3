@@ -38,6 +38,7 @@
         #promptInput { flex: 1; padding: 10px 16px; border: 1px solid #e2e8f0; border-radius: 20px; outline: none; }
         #sendBtn { width: 38px; height: 38px; background-color: #4f46e5; color: white; border: none; border-radius: 50%; cursor: pointer; display: flex; justify-content: center; align-items: center; }
         #sendBtn:disabled { background-color: #e2e8f0; color: #94a3b8; }
+        .think-switch { display: flex; align-items: center; gap: 4px; font-size: 0.85rem; color: #475569; white-space: nowrap; user-select: none; cursor: pointer; }
         .cursor { display: inline-block; width: 2px; height: 1.2em; background-color: #4f46e5; animation: blink 1s step-end infinite; vertical-align: middle; }
         @keyframes blink { 50% { opacity: 0; } }
 
@@ -62,6 +63,10 @@
     </div>
     <div class="chat-input-area">
         <input type="text" id="promptInput" placeholder="输入问题..." autocomplete="off"/>
+        <!-- 深度思考开关：关闭后模型不再输出 reasoning，节省 Token；状态记在 localStorage 方便反复对比 -->
+        <label class="think-switch" title="关闭后不输出思考过程，节省 Token">
+            <input type="checkbox" id="thinkingToggle" checked/>深度思考
+        </label>
         <button id="sendBtn"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"></line><polygon points="22 2 15 22 11 13 2 9 22 2"></polygon></svg></button>
     </div>
 </div>
@@ -70,6 +75,10 @@
     const chatMessages = document.getElementById('chatMessages');
     const promptInput = document.getElementById('promptInput');
     const sendBtn = document.getElementById('sendBtn');
+    const thinkingToggle = document.getElementById('thinkingToggle');
+    thinkingToggle.checked = localStorage.getItem('pap-ai-thinking') !== 'off';
+    thinkingToggle.addEventListener('change', () =>
+        localStorage.setItem('pap-ai-thinking', thinkingToggle.checked ? 'on' : 'off'));
 
     const languageAliasMap = {
         'ql': 'javascript',
@@ -438,10 +447,11 @@
         let errorMessage = '';
 
         try {
+            const thinking = thinkingToggle.checked;
             const response = await fetch('/api/ai/agent/stream', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ prompt, chatId })
+                body: JSON.stringify({ prompt, chatId, thinking })
             });
             if (!response.ok) throw new Error('网络请求失败');
 
