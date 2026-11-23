@@ -35,6 +35,7 @@
         <module>pap4j-boot3-example-dynamic-form</module>
         <module>pap4j-boot3-example-spring-ai</module>
         <module>pap4j-boot3-example-nginx</module>
+        <module>pap4j-boot3-example-baidupan</module>
     </modules>
 
     <properties>
