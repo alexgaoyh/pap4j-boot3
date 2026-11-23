@@ -543,6 +543,9 @@ public class MuPdfService implements AutoCloseable {
         try {
             page = loadPageChecked(managed, pageNum);
             return page.getLabel();
+        } catch (IndexOutOfBoundsException oob) {
+            // 页码越界属于调用方参数错误，按 Javadoc 契约原样抛出
+            throw oob;
         } catch (RuntimeException e) {
             log.error("[MuPDF-Label] 读取页码标签失败: {} 第 {} 页", pdfPath, pageNum + 1, e);
             throw new IllegalStateException("读取页码标签失败: " + pdfPath + " 第 " + (pageNum + 1) + " 页 -> "
@@ -591,6 +594,9 @@ public class MuPdfService implements AutoCloseable {
                         valid ? round(bounds.y1) : 0.0));
             }
             return result;
+        } catch (IndexOutOfBoundsException oob) {
+            // 页码越界属于调用方参数错误，按 Javadoc 契约原样抛出
+            throw oob;
         } catch (RuntimeException e) {
             log.error("[MuPDF-Link] 读取页面链接失败: {} 第 {} 页", pdfPath, pageNum + 1, e);
             throw new IllegalStateException("读取页面链接失败: " + pdfPath + " 第 " + (pageNum + 1) + " 页 -> "
@@ -1581,8 +1587,24 @@ public class MuPdfService implements AutoCloseable {
                                 if (tmpPix == null) {
                                     return null;
                                 }
-                                tmpPix.saveAsPNG(tmpFile.toAbsolutePath().toString());
-                                return tmpFile.toAbsolutePath().toString();
+                                String target = tmpFile.toAbsolutePath().toString();
+                                try {
+                                    tmpPix.saveAsPNG(target);
+                                } catch (RuntimeException notGrayOrRgb) {
+                                    // saveAsPNG 只接受灰度/RGB，CMYK、Indexed 等先转 RGB 再写
+                                    Pixmap rgbPix = tmpPix.convertToColorSpace(ColorSpace.DeviceRGB, null, null,
+                                            0, tmpPix.getAlpha());
+                                    if (rgbPix == null) {
+                                        throw new IllegalStateException("内嵌图片颜色空间转换失败: "
+                                                                        + tmpPix.getColorSpace());
+                                    }
+                                    try {
+                                        rgbPix.saveAsPNG(target);
+                                    } finally {
+                                        closeQuietly(rgbPix);
+                                    }
+                                }
+                                return target;
                             } finally {
                                 closeQuietly(tmpPix);
                             }
