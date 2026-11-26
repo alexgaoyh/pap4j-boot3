@@ -1,6 +1,7 @@
 package cn.net.pap.common.core.util;
 
 import cn.net.pap.common.core.dto.ProcessResult;
+import cn.net.pap.common.core.listener.ProcessLifecycleListener;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -36,16 +37,34 @@ public class ProcessPoolUtil {
      * @return 进程执行结果
      */
     public static ProcessResult runCommand(List<String> command, long timeoutSec, ExecutorService executor) {
+        return runCommand(command, timeoutSec, executor, null);
+    }
+
+    /**
+     * 带生命周期回调的执行。
+     * <p>
+     * 与上面的区别只有一点：进程<b>刚启动</b>时会把 pid 交给调用方。这是进程存活期间唯一能拿到 pid 的时机，
+     * 调用方可以借此把它写进磁盘/业务表，JVM 崩溃后依然能对账。
+     * </p>
+     *
+     * @param command    命令列表
+     * @param timeoutSec 超时时间(秒)，<=0 表示不限时
+     * @param executor   外部传入的线程池，用于异步读取流
+     * @param listener   生命周期回调，null 表示不需要回调
+     * @return 进程执行结果
+     */
+    public static ProcessResult runCommand(List<String> command, long timeoutSec, ExecutorService executor,
+                                           ProcessLifecycleListener listener) {
         if (executor == null) {
             throw new IllegalArgumentException("ExecutorService 不能为空，必须由外部传入！");
         }
         if (command == null || command.isEmpty()) {
             throw new IllegalArgumentException("执行命令不能为空！");
         }
-        return run(command, timeoutSec, executor);
+        return run(command, timeoutSec, executor, listener);
     }
 
-    private static ProcessResult run(List<String> command, long timeoutSec, ExecutorService executor) {
+    private static ProcessResult run(List<String> command, long timeoutSec, ExecutorService executor, ProcessLifecycleListener listener) {
         Process process = null;
         Long pid = null;
         Long pidStartMillis = null;
@@ -76,6 +95,11 @@ public class ProcessPoolUtil {
                 pidStartMillis = process.info().startInstant().map(java.time.Instant::toEpochMilli).orElse(null);
             } catch (Exception e) {
                 log.warn("[ProcessPoolUtil] 获取进程启动时间失败, pid: {}", pid, e);
+            }
+
+            // 进程已启动：这是唯一能在「进程还活着」时拿到 pid 的时机，交给调用方自行处理
+            if (listener != null) {
+                listener.onStarted(pid, pidStartMillis, command);
             }
 
             // 处理跨平台运行时的流编码问题
@@ -111,6 +135,9 @@ public class ProcessPoolUtil {
                 isFinished = process.waitFor(timeoutSec, TimeUnit.SECONDS);
                 if (!isFinished) {
                     log.warn("[ProcessPoolUtil] 进程执行超时，准备强杀: {}", command);
+                    if (listener != null) {
+                        listener.onFinished(pid, false, -1, true);
+                    }
                     return new ProcessResult(false, -1, out + "\nTIMEOUT_OR_KILLED", pid, pidStartMillis, true);
                 }
             } else {
@@ -130,16 +157,25 @@ public class ProcessPoolUtil {
                 // 忽略 ExecutionException 和 InterruptedException
             }
 
+            if (listener != null) {
+                listener.onFinished(pid, isFinished, process.exitValue(), false);
+            }
             return new ProcessResult(isFinished, process.exitValue(), out.toString(), pid, pidStartMillis, false);
 
         } catch (InterruptedException e) {
             log.error("[ProcessPoolUtil] 收到主线程中断信号，正在强杀子进程...", e);
             // 重新设置中断状态，好让上层调用者（如线程池）知道线程已被中断
             Thread.currentThread().interrupt();
+            if (listener != null) {
+                listener.onFinished(pid, false, -1, false);
+            }
             return new ProcessResult(false, -1, out + "\nEXECUTION_INTERRUPTED", pid, pidStartMillis, false);
 
         } catch (Exception e) {
             log.error("[ProcessPoolUtil] 执行外部命令失败: {}", command, e);
+            if (listener != null) {
+                listener.onFinished(pid, false, -1, false);
+            }
             return new ProcessResult(false, -1, out + "\nERROR: " + e.getMessage(), pid, pidStartMillis, false);
         } finally {
             if (process != null) {
