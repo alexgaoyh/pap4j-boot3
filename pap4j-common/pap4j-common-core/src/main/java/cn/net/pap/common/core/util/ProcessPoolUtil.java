@@ -47,6 +47,8 @@ public class ProcessPoolUtil {
 
     private static ProcessResult run(List<String> command, long timeoutSec, ExecutorService executor) {
         Process process = null;
+        Long pid = null;
+        Long pidStartMillis = null;
         // 使用线程安全的 StringBuffer 替代 StringBuilder
         StringBuffer out = new StringBuffer();
         AtomicBoolean isOomRisk = new AtomicBoolean(false);
@@ -68,6 +70,13 @@ public class ProcessPoolUtil {
             // ==============================================================================
             process = new ProcessBuilder(command).redirectErrorStream(true).start();
             final Process finalProcess = process;
+
+            pid = process.pid();
+            try {
+                pidStartMillis = process.info().startInstant().map(java.time.Instant::toEpochMilli).orElse(null);
+            } catch (Exception e) {
+                log.warn("[ProcessPoolUtil] 获取进程启动时间失败, pid: {}", pid, e);
+            }
 
             // 处理跨平台运行时的流编码问题
             boolean isWindows = System.getProperty("os.name").toLowerCase().contains("win");
@@ -102,7 +111,7 @@ public class ProcessPoolUtil {
                 isFinished = process.waitFor(timeoutSec, TimeUnit.SECONDS);
                 if (!isFinished) {
                     log.warn("[ProcessPoolUtil] 进程执行超时，准备强杀: {}", command);
-                    return new ProcessResult(false, -1, out + "\nTIMEOUT_OR_KILLED");
+                    return new ProcessResult(false, -1, out + "\nTIMEOUT_OR_KILLED", pid, pidStartMillis, true);
                 }
             } else {
                 // 这个方法会响应中断并抛出 InterruptedException
@@ -121,17 +130,17 @@ public class ProcessPoolUtil {
                 // 忽略 ExecutionException 和 InterruptedException
             }
 
-            return new ProcessResult(isFinished, process.exitValue(), out.toString());
+            return new ProcessResult(isFinished, process.exitValue(), out.toString(), pid, pidStartMillis, false);
 
         } catch (InterruptedException e) {
             log.error("[ProcessPoolUtil] 收到主线程中断信号，正在强杀子进程...", e);
             // 重新设置中断状态，好让上层调用者（如线程池）知道线程已被中断
             Thread.currentThread().interrupt();
-            return new ProcessResult(false, -1, out + "\nEXECUTION_INTERRUPTED");
+            return new ProcessResult(false, -1, out + "\nEXECUTION_INTERRUPTED", pid, pidStartMillis, false);
 
         } catch (Exception e) {
             log.error("[ProcessPoolUtil] 执行外部命令失败: {}", command, e);
-            return new ProcessResult(false, -1, out + "\nERROR: " + e.getMessage());
+            return new ProcessResult(false, -1, out + "\nERROR: " + e.getMessage(), pid, pidStartMillis, false);
         } finally {
             if (process != null) {
 
