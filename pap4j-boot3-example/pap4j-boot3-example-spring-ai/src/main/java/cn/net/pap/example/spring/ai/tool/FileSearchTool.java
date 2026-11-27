@@ -19,6 +19,7 @@ import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
@@ -238,83 +239,180 @@ public class FileSearchTool implements AgentTool {
     }
 
     /**
-     * 工具：读取单篇文档正文，支持全文与行号切片两种模式。
+     * 工具：读取知识库文档正文，支持单篇 / 多篇 / 行号切片。
      * <p>
-     * 合并了原有「全文读取」与「行区间读取」两种能力，模型无需在两者间做选择：
-     * 只传 path 读全文；传 startLine/endLine 则切片读取。
+     * {@code path} 可用 {@code |} 分隔多篇，用于「函数对比」这类必须同时看多篇的题目，把 N 轮串行读取压成 1 轮。
+     * 整批共享与单篇读取相同的 {@link #MAX_READ_CHARS} 字符预算（按正文实际字符数记账），
+     * 预算耗尽的文档在末尾列出名字，交由模型下一轮单独读取。
+     * </p>
+     * <p>
+     * 任何一段内容被截断时都会给出可直接照抄的续读参数（Pi / Claude Code 式分页协议），模型无需自己推算行号。
+     * </p>
      *
-     * @param path      相对于知识库根目录的文档路径，例如 {@code function_tree_flatten.md}
+     * @param path      相对知识库根目录的文档路径，可用 {@code |} 分隔多篇
      * @param startLine 起始行号（从 1 开始，包含）；为空则从首行开始
      * @param endLine   结束行号（包含）；为空则读取到末尾
-     * @return 文档正文或指定行区间的片段；越界、不存在或过大时返回可预期的错误文本
+     * @return 单篇正文，或多篇正文按传入顺序拼接；越界 / 不存在 / 超预算时给出可操作的提示
      */
-    @Tool(name = "FileSearchTool-readDoc", description = "读取知识库文档正文。只传 path 读全文；传 startLine/endLine 读指定行号区间（推荐先用 grepContent 拿到行号再切片，避免长文塞爆上下文）。")
+    @Tool(name = "FileSearchTool-readDoc", description = "读取知识库文档正文。只传 path 读全文；传 startLine/endLine 读指定行号区间（推荐先用 grepContent 拿到行号再切片）。path 可用 | 分隔多篇：需要对比 2~3 篇时请一次传完（如 a.md|b.md|c.md），不要一篇一篇读。")
     public String readDoc(
-            @ToolParam(description = "文档相对路径，如 function_tree_flatten.md、function_isblank.md") String path,
+            @ToolParam(description = "文档相对路径，可用 | 分隔多篇一次读完，如 function_tree_flatten.md|function_tree_leaf_flatten.md") String path,
             @ToolParam(description = "起始行号（从 1 开始，包含）；省略则读全文") Integer startLine,
             @ToolParam(description = "结束行号（包含）；省略则读到末尾") Integer endLine) {
-        boolean sliced = startLine != null || endLine != null;
-        emitActivity("\n> 📖 **[智能体文档阅读]** 阅读文档: `" + path + "`"
-                     + (sliced ? " (L" + startLine + "-" + endLine + ")" : " (全文)") + "\n");
-        if (path == null || path.isBlank()) {
+        List<String> paths = splitPaths(path);
+        if (paths.isEmpty()) {
             emitActivity("> ❌ **[读取失败]** 路径为空\n\n");
             return "错误：文档路径不能为空";
         }
+        boolean sliced = startLine != null || endLine != null;
+        emitActivity("\n> 📖 **[智能体文档阅读]** 阅读文档: "
+                     + paths.stream().map(p -> "`" + p + "`").collect(Collectors.joining(" / "))
+                     + (sliced ? " (L" + startLine + "-" + endLine + ")" : " (全文)") + "\n");
+
+        List<String> blocks = new ArrayList<>(paths.size() + 1);
+        List<String> overBudget = new ArrayList<>();
+        int remaining = MAX_READ_CHARS;
+        for (String relativePath : paths) {
+            if (remaining <= 0) {
+                overBudget.add(relativePath);
+                continue;
+            }
+            DocRead read = loadDoc(relativePath, startLine, endLine, sliced, remaining);
+            if (read.error() != null) {
+                blocks.add(read.error());
+                continue;
+            }
+            blocks.add(render(read));
+            remaining -= read.contentChars();
+        }
+        if (!overBudget.isEmpty()) {
+            blocks.add("...(本次批量已达 " + MAX_READ_CHARS + " 字符预算，以下 " + overBudget.size()
+                       + " 篇未读取：" + String.join("、", overBudget) + "；请单独调用 readDoc 读取)");
+        }
+        return String.join("\n", blocks);
+    }
+
+    /**
+     * 把 {@code path} 参数拆成去重、保序的文档路径列表（{@code | , ;} 与中文标点都视为分隔符）。
+     *
+     * @param path 原始路径参数
+     * @return 路径列表；参数为空时返回空列表
+     */
+    private static List<String> splitPaths(String path) {
+        if (path == null || path.isBlank()) {
+            return List.of();
+        }
+        Set<String> unique = new LinkedHashSet<>(4);
+        for (String one : path.split("[|,;，；]+")) {
+            String trimmed = one.trim();
+            if (!trimmed.isEmpty()) {
+                unique.add(trimmed);
+            }
+        }
+        return new ArrayList<>(unique);
+    }
+
+    /**
+     * 读取单篇文档并归一切片结果：全文读取等价于 {@code [1, MAX]} 的切片，两条路径共用同一套校验与预算。
+     *
+     * @param path       文档相对路径
+     * @param startLine  起始行号（可为空）
+     * @param endLine    结束行号（可为空）
+     * @param sliced     是否显式指定了行号区间
+     * @param charBudget 本篇可用的字符预算
+     * @return 读取结果；失败时 {@code error} 为面向模型的提示文本
+     */
+    private DocRead loadDoc(String path, Integer startLine, Integer endLine, boolean sliced, int charBudget) {
+        Path target = sandboxRoot.resolve(path).normalize();
+        // 防止 ../../ 目录穿越读取沙箱外的文件
+        if (!target.startsWith(sandboxRoot)) {
+            emitActivity("> ❌ **[安全拦截]** 路径越界沙箱\n\n");
+            return DocRead.error("错误：路径越界，仅允许访问知识库目录内的文档");
+        }
+        if (!Files.isRegularFile(target)) {
+            emitActivity("> ⚠️ **[读取反馈]** 文档不存在: `" + path + "`\n\n");
+            return DocRead.error("未找到文档: " + path + "，请先调用 FileSearchTool-grepContent 检索确认路径");
+        }
+        int start = sliced ? Math.max(1, startLine != null ? startLine : 1) : 1;
+        int end = sliced ? Math.max(start, endLine != null ? endLine : Integer.MAX_VALUE) : Integer.MAX_VALUE;
+        if (end - start + 1 > MAX_READ_LINES) {
+            end = start + MAX_READ_LINES - 1;
+        }
+        String relative = sandboxRoot.relativize(target).toString().replace('\\', '/');
         try {
-            Path target = sandboxRoot.resolve(path).normalize();
-            // 防止 ../../ 目录穿越读取沙箱外的文件
-            if (!target.startsWith(sandboxRoot)) {
-                emitActivity("> ❌ **[安全拦截]** 路径越界沙箱\n\n");
-                return "错误：路径越界，仅允许访问知识库目录内的文档";
-            }
-            if (!Files.isRegularFile(target)) {
-                emitActivity("> ⚠️ **[读取反馈]** 文档不存在: `" + path + "`\n\n");
-                return "未找到文档: " + path + "，请先调用 FileSearchTool-grepContent 检索确认路径";
-            }
-
-            String relative = sandboxRoot.relativize(target).toString().replace('\\', '/');
-            if (!sliced) {
-                FileSearch.LineSlice slice = FileSearch.readLines(target, 1, Integer.MAX_VALUE, MAX_READ_CHARS);
-                String text = String.join("\n", slice.lines());
-                emitActivity("> 📄 **[读取反馈]** 成功载入正文 (" + text.length() + " 字符)\n\n");
-                if (slice.truncatedByChars()) {
-                    text = text
-                           + "\n...(文档过长已截断，剩余内容请指定 startLine/endLine 切片读取，或使用 FileSearchTool-grepContent 按需检索)";
-                }
-                return "### 文件: " + relative + "\n" + text;
-            }
-
-            int start = Math.max(1, startLine != null ? startLine : 1);
-            int end = Math.max(start, endLine != null ? endLine : Integer.MAX_VALUE);
-            if (end - start + 1 > MAX_READ_LINES) {
-                end = start + MAX_READ_LINES - 1;
-            }
-
-            FileSearch.LineSlice slice = FileSearch.readLines(target, start, end, MAX_READ_CHARS);
+            FileSearch.LineSlice slice = FileSearch.readLines(target, start, end, charBudget);
             if (slice.totalLines() == 0) {
-                emitActivity("> ⚠️ **[切片反馈]** 内容为空: `" + path + "`\n\n");
-                return "文档内容为空: " + path;
+                emitActivity("> ⚠️ **[读取反馈]** 内容为空: `" + path + "`\n\n");
+                return DocRead.error("文档内容为空: " + path);
             }
             if (start > slice.totalLines()) {
-                emitActivity("> ❌ **[切片反馈]** 起始行超限\n\n");
-                return "错误：起始行号 " + start + " 超过文档总行数 (" + slice.totalLines() + " 行)";
+                emitActivity("> ❌ **[读取反馈]** 起始行超限\n\n");
+                return DocRead.error("错误：起始行号 " + start + " 超过文档总行数 (" + slice.totalLines() + " 行)");
             }
-
-            emitActivity("> 📄 **[切片反馈]** 成功切片读取 " + slice.lines().size() + " 行内容\n\n");
-            StringBuilder sb = new StringBuilder();
-            sb.append("### 文件: ").append(relative).append(" (L").append(slice.startLine()).append("-L")
-                    .append(slice.endLine()).append(" / 共 ").append(slice.totalLines()).append(" 行)\n");
-            for (int i = 0; i < slice.lines().size(); i++) {
-                sb.append("L").append(slice.startLine() + i).append(": ").append(slice.lines().get(i)).append("\n");
+            int contentChars = 0;
+            for (String line : slice.lines()) {
+                contentChars += line.length();
             }
-            if (slice.truncatedByChars()) {
-                sb.append("...(内容已达单次最大字符上限，后续行已截断)\n");
-            }
-            return sb.toString();
+            emitActivity("> 📄 **[读取反馈]** 成功读取 " + slice.lines().size() + " 行 / " + contentChars + " 字符\n\n");
+            return new DocRead(relative, slice, sliced, contentChars, null);
         } catch (IOException e) {
             log.error("[FileSearchTool] 文档读取失败, path: {}, range: [{}, {}]", path, startLine, endLine, e);
             emitActivity("> ❌ **[读取异常]** " + e.getMessage() + "\n\n");
-            return "读取异常: " + e.getMessage();
+            return DocRead.error("读取异常: " + e.getMessage());
+        }
+    }
+
+    /**
+     * 渲染单篇读取结果；内容未读完时在尾部追加可直接照抄的续读参数。
+     *
+     * @param doc 读取结果
+     * @return 形如 {@code ### 文件: x.md (L1-L29 / 共 29 行)} 的文本块
+     */
+    private String render(DocRead doc) {
+        FileSearch.LineSlice slice = doc.slice();
+        StringBuilder sb = new StringBuilder(1024);
+        sb.append("### 文件: ").append(doc.relativePath());
+        if (doc.sliced()) {
+            sb.append(" (L").append(slice.startLine()).append("-L").append(slice.endLine())
+              .append(" / 共 ").append(slice.totalLines()).append(" 行)");
+        }
+        sb.append("\n");
+        for (int i = 0; i < slice.lines().size(); i++) {
+            if (doc.sliced()) {
+                sb.append("L").append(slice.startLine() + i).append(": ");
+            }
+            sb.append(slice.lines().get(i)).append("\n");
+        }
+        int nextStart = slice.endLine() + 1;
+        if (nextStart <= slice.totalLines()) {
+            int nextEnd = Math.min(slice.totalLines(), nextStart + MAX_READ_LINES - 1);
+            sb.append("...(已显示 L").append(slice.startLine()).append("-L").append(slice.endLine())
+              .append(" / 共 ").append(slice.totalLines()).append(" 行；继续请调用 readDoc(\"")
+              .append(doc.relativePath()).append("\", ").append(nextStart).append(", ").append(nextEnd).append("))\n");
+        }
+        return sb.toString();
+    }
+
+    /**
+     * 单篇读取结果（成功时携带切片，失败时仅携带面向模型的提示）。
+     *
+     * @param relativePath 相对知识库根目录的路径
+     * @param slice        行区间切片（失败时为 {@code null}）
+     * @param sliced       是否按行号区间读取（决定是否输出行号前缀）
+     * @param contentChars 正文实际字符数（与 {@link #MAX_READ_CHARS} 同量纲，用于批量预算记账）
+     * @param error        面向模型的失败提示；成功时为 {@code null}
+     */
+    private record DocRead(String relativePath, FileSearch.LineSlice slice, boolean sliced,
+                           int contentChars, String error) {
+
+        /**
+         * 构造失败结果。
+         *
+         * @param message 面向模型的提示文本
+         * @return 失败结果
+         */
+        static DocRead error(String message) {
+            return new DocRead(null, null, false, 0, message);
         }
     }
 
