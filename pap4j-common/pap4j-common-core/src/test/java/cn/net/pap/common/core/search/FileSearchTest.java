@@ -11,6 +11,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -18,6 +19,7 @@ import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class FileSearchTest {
@@ -568,5 +570,307 @@ public class FileSearchTest {
         assertEquals(13, headings.get(2).lineNumber());
         assertEquals(3, headings.get(2).level());
         assertEquals("1.1.1 Valid Heading", headings.get(2).title());
+    }
+
+    @Test
+    void count_singleAndMultiOccurrencesAndRegex_returnsExactLineAndMatchCounts(@TempDir Path dir) throws IOException {
+        Path docA = dir.resolve("a.md");
+        Path docB = dir.resolve("b.md");
+        Files.writeString(docA, "LIST foo LIST bar LIST\nsecond LIST line\nno hit\n", StandardCharsets.UTF_8);
+        Files.writeString(docB, "only one LIST here\n", StandardCharsets.UTF_8);
+
+        // 全库按词统计：lineCount 与 matchCount 区分，且不受 maxLines=1 截断
+        List<FileSearch.TermFileMatch> stats = FileSearch.count(dir,
+                FileSearch.SearchOptions.ofKeywords("LIST").withMaxLines(1));
+        assertEquals(2, stats.size());
+        FileSearch.TermFileMatch a = stats.stream().filter(m -> m.relativePath().equals("a.md")).findFirst().orElseThrow();
+        assertEquals(2L, a.totalMatchedLines());
+        assertEquals(2L, a.termCounts().get(0).lineCount());
+        assertEquals(4L, a.termCounts().get(0).matchCount());
+        assertTrue(a.lines().isEmpty());
+
+        // 单文件作为 root 也可直接统计
+        List<FileSearch.TermFileMatch> singleDoc = FileSearch.count(docA, FileSearch.SearchOptions.ofKeywords("LIST"));
+        assertEquals(1, singleDoc.size());
+        assertEquals("a.md", singleDoc.get(0).relativePath());
+        assertEquals(4L, singleDoc.get(0).termCounts().get(0).matchCount());
+
+        // 正则计数模式
+        List<FileSearch.TermFileMatch> regexStats = FileSearch.count(dir, FileSearch.SearchOptions.ofRegex("LIST|bar"));
+        FileSearch.TermFileMatch regexA = regexStats.stream().filter(m -> m.relativePath().equals("a.md")).findFirst().orElseThrow();
+        assertEquals(2L, regexA.totalMatchedLines());
+        assertEquals(5L, regexA.termCounts().get(0).matchCount());
+    }
+
+    @Test
+    void searchTerms_aliasesAndBudget_preservesFullCountsAndAttribution(@TempDir Path dir) throws IOException {
+        Path joinDoc = dir.resolve("join.md");
+        Path sizeDoc = dir.resolve("size.md");
+        Files.writeString(joinDoc, """
+                ## LIST_JOIN 列表元素拼接
+                LIST_JOIN(list, sep) 用于拼接列表元素，LIST 出现多次 LIST
+                注意 list 为空时返回空串
+                """, StandardCharsets.UTF_8);
+        Files.writeString(sizeDoc, """
+                ## LIST_SIZE
+                LIST_SIZE(list) 统计 list 长度
+                """, StandardCharsets.UTF_8);
+
+        List<FileSearch.TermQuery> queries = List.of(
+                FileSearch.TermQuery.ofAliases("拼接", List.of("拼接", "LIST_JOIN"), false, FileSearch.WordBoundary.NONE, false),
+                FileSearch.TermQuery.smart("LIST", false, false),
+                FileSearch.TermQuery.of("TREE_MAP")
+        );
+
+        // 全局限制保留 2 行文本，但 totalMatchedLines 与 termCounts 必须完整不丢失
+        FileSearch.SearchOptions opts = FileSearch.SearchOptions.defaults().withMaxLines(2);
+        List<FileSearch.TermFileMatch> results = FileSearch.searchTerms(dir, opts, queries, FileSearch.MatchMode.CONTENT, 2);
+
+        assertEquals(2, results.size());
+        FileSearch.TermFileMatch joinMatch = results.stream().filter(m -> m.relativePath().equals("join.md")).findFirst().orElseThrow();
+        assertEquals(3L, joinMatch.totalMatchedLines());
+        // "拼接" 组在第 1 行和第 2 行均有出现（每行各 2 次：LIST_JOIN 与 拼接，行计数只记 2 行、总命中 4 次）
+        assertEquals("拼接", joinMatch.termCounts().get(0).label());
+        assertEquals(2L, joinMatch.termCounts().get(0).lineCount());
+        assertEquals(4L, joinMatch.termCounts().get(0).matchCount());
+        // "LIST"（ALNUM 边界）命中 LIST_JOIN、list、LIST（共 3 行、6 次）
+        assertEquals(3L, joinMatch.termCounts().get(1).lineCount());
+        assertEquals(6L, joinMatch.termCounts().get(1).matchCount());
+        // 未命中词统计为 0
+        assertEquals(0L, joinMatch.termCounts().get(2).matchCount());
+
+        // 行文本总预算被裁至 2 行，且携带准确词组索引
+        long totalEmittedLines = results.stream().mapToLong(m -> m.lines().size()).sum();
+        assertEquals(2L, totalEmittedLines);
+        assertEquals(List.of(0, 1), joinMatch.lines().get(0).matchedGroupIndices());
+    }
+
+    @Test
+    void searchTerms_wordBoundaryAndMixedCase_preventsFalseSubstrings(@TempDir Path dir) throws IOException {
+        Path doc = dir.resolve("code.txt");
+        Files.writeString(doc, """
+                void format(String main) {
+                    MAP(id, LIST_MAP);
+                    map(in, or);
+                }
+                """, StandardCharsets.UTF_8);
+
+        List<FileSearch.TermQuery> queries = List.of(
+                FileSearch.TermQuery.smart("ID", false, false),
+                FileSearch.TermQuery.smart("IN", false, false),
+                FileSearch.TermQuery.smart("OR", false, false),
+                // 混合词表里同形词不同规则：小写忽略大小写（ALNUM） vs 全大写严格区分（IDENTIFIER）
+                FileSearch.TermQuery.of("map", false, FileSearch.WordBoundary.ALNUM, false),
+                FileSearch.TermQuery.of("MAP", true, FileSearch.WordBoundary.IDENTIFIER, false)
+        );
+
+        List<FileSearch.TermFileMatch> results = FileSearch.searchTerms(dir, FileSearch.SearchOptions.defaults(), queries, FileSearch.MatchMode.COUNT_ONLY, 0);
+        assertEquals(1, results.size());
+        List<FileSearch.TermCount> counts = results.get(0).termCounts();
+
+        // void / main / format 中的子串全被拦截，仅独立参数 id / in / or 命中
+        assertEquals(1L, counts.get(0).matchCount());
+        assertEquals(1L, counts.get(1).matchCount());
+        assertEquals(1L, counts.get(2).matchCount());
+        // map (ALNUM, ignoreCase) 命中 MAP(...)、LIST_MAP、map(...) 共 3 次
+        assertEquals(3L, counts.get(3).matchCount());
+        // MAP (IDENTIFIER, caseSensitive) 不命中 LIST_MAP（前缀下划线）也不命中 lowercase map，仅命中 MAP(...)
+        assertEquals(1L, counts.get(4).matchCount());
+    }
+
+    @Test
+    void searchTerms_requiredAndFilesOnly_returnsMatchingFiles(@TempDir Path dir) throws IOException {
+        Path onlyA = dir.resolve("onlyA.md");
+        Path both = dir.resolve("both.md");
+        StringBuilder bigBoth = new StringBuilder();
+        for (int i = 0; i < 40; i++) {
+            bigBoth.append("padding alpha line ").append(i).append('\n');
+        }
+        bigBoth.append("target beta line\nanother alpha line\n");
+        Files.writeString(onlyA, "alpha without second term\n", StandardCharsets.UTF_8);
+        Files.writeString(both, bigBoth.toString(), StandardCharsets.UTF_8);
+
+        List<FileSearch.TermQuery> queries = List.of(
+                FileSearch.TermQuery.of("alpha", true, FileSearch.WordBoundary.NONE, true),
+                FileSearch.TermQuery.of("beta", true, FileSearch.WordBoundary.NONE, true)
+        );
+        List<FileSearch.TermFileMatch> filesOnly = FileSearch.searchTerms(
+                dir, FileSearch.SearchOptions.defaults(), queries, FileSearch.MatchMode.FILES_ONLY, 0);
+        assertEquals(1, filesOnly.size());
+        assertEquals("both.md", filesOnly.get(0).relativePath());
+        assertTrue(filesOnly.get(0).termCounts().isEmpty());
+
+        List<FileSearch.TermFileMatch> streamingFilesOnly = FileSearch.searchTerms(
+                dir, FileSearch.SearchOptions.defaults().withInlineReadLimit(32),
+                queries, FileSearch.MatchMode.FILES_ONLY, 0);
+        assertEquals(1, streamingFilesOnly.size());
+        assertEquals("both.md", streamingFilesOnly.get(0).relativePath());
+
+        List<FileSearch.TermFileMatch> orFilesOnly = FileSearch.searchTerms(
+                dir, FileSearch.SearchOptions.defaults(),
+                List.of(FileSearch.TermQuery.of("alpha")), FileSearch.MatchMode.FILES_ONLY, 0);
+        assertEquals(2, orFilesOnly.size());
+    }
+
+    @Test
+    void searchTerms_streamingAndInvalidArgs_matchesWholeFile(@TempDir Path dir) throws IOException {
+        Path both = dir.resolve("both.md");
+        StringBuilder bigBoth = new StringBuilder();
+        for (int i = 0; i < 40; i++) {
+            bigBoth.append("padding alpha line ").append(i).append('\n');
+        }
+        bigBoth.append("target beta line\nanother alpha line\n");
+        Files.writeString(both, bigBoth.toString(), StandardCharsets.UTF_8);
+
+        List<FileSearch.TermQuery> queries = List.of(
+                FileSearch.TermQuery.of("alpha", true, FileSearch.WordBoundary.NONE, true),
+                FileSearch.TermQuery.of("beta", true, FileSearch.WordBoundary.NONE, true)
+        );
+        List<FileSearch.TermFileMatch> whole = FileSearch.searchTerms(
+                dir, FileSearch.SearchOptions.defaults().withInlineReadLimit(0).withParallel(false),
+                queries, FileSearch.MatchMode.CONTENT, 5);
+        List<FileSearch.TermFileMatch> streaming = FileSearch.searchTerms(
+                dir, FileSearch.SearchOptions.defaults().withInlineReadLimit(64).withParallel(true),
+                queries, FileSearch.MatchMode.CONTENT, 5);
+
+        assertEquals(1, whole.size());
+        assertEquals(1, streaming.size());
+        assertEquals(whole.get(0).totalMatchedLines(), streaming.get(0).totalMatchedLines());
+        assertEquals(whole.get(0).termCounts(), streaming.get(0).termCounts());
+        assertEquals(whole.get(0).lines(), streaming.get(0).lines());
+
+        assertThrows(IllegalArgumentException.class, () -> FileSearch.TermQuery.of(""));
+        assertThrows(IllegalArgumentException.class, () -> FileSearch.TermQuery.ofAliases("x", List.of(), true, null, false));
+        assertThrows(IllegalArgumentException.class, () -> FileSearch.searchTerms(dir, null, List.of(), FileSearch.MatchMode.COUNT_ONLY, 0));
+        assertThrows(IllegalArgumentException.class, () -> FileSearch.count(dir, FileSearch.SearchOptions.defaults()));
+    }
+
+    @Test
+    void countAndSearchTerms_aliasesAndRegexStreaming_handlesOverlapsAndGlobs(@TempDir Path dir) throws IOException {
+        Path aliasDoc = dir.resolve("alias.md");
+        Files.writeString(aliasDoc, "LIST list\naaa\n", StandardCharsets.UTF_8);
+        List<FileSearch.TermFileMatch> aliasRes = FileSearch.searchTerms(
+                aliasDoc,
+                FileSearch.SearchOptions.defaults().withIncludeGlobs(Set.of("*.md")),
+                List.of(
+                        FileSearch.TermQuery.ofAliases("list", List.of("LIST", "list"), false, null, false),
+                        FileSearch.TermQuery.of("aa")
+                ),
+                FileSearch.MatchMode.CONTENT,
+                0);
+        assertEquals(1, aliasRes.size());
+        assertEquals("alias.md", aliasRes.get(0).relativePath());
+        assertEquals(1L, aliasRes.get(0).termCounts().get(0).lineCount());
+        assertEquals(2L, aliasRes.get(0).termCounts().get(0).matchCount());
+        assertEquals(2L, aliasRes.get(0).termCounts().get(1).matchCount());
+
+        List<FileSearch.TermFileMatch> multiCount = FileSearch.count(aliasDoc, FileSearch.SearchOptions.ofKeywords("LIST", "aaa"));
+        assertEquals(2, multiCount.get(0).termCounts().size());
+        assertEquals(1, FileSearch.count(aliasDoc, FileSearch.SearchOptions.ofKeywords(" ")).size());
+
+        Path regexDoc = dir.resolve("regex_big.txt");
+        Files.writeString(regexDoc, "line one target\nline two\nend_without_nl", StandardCharsets.UTF_8);
+        FileSearch.SearchOptions regexOpts = FileSearch.SearchOptions.ofRegex("target|$").withInlineReadLimit(10);
+        List<FileSearch.TermFileMatch> regexWhole = FileSearch.count(regexDoc, regexOpts.withInlineReadLimit(0));
+        List<FileSearch.TermFileMatch> regexStream = FileSearch.count(regexDoc, regexOpts);
+        assertEquals(regexWhole.get(0).totalMatchedLines(), regexStream.get(0).totalMatchedLines());
+        assertEquals(regexWhole.get(0).termCounts(), regexStream.get(0).termCounts());
+    }
+
+    @Test
+    void countAndSearchTerms_utf16BinaryAndGlobalBudget_behavesConsistently(@TempDir Path dir) throws IOException {
+        Path utf16 = dir.resolve("utf16.txt");
+        byte[] bom = new byte[]{(byte) 0xFF, (byte) 0xFE};
+        byte[] body = "hello MAP\n".getBytes(StandardCharsets.UTF_16LE);
+        byte[] utf16Bytes = new byte[bom.length + body.length];
+        System.arraycopy(bom, 0, utf16Bytes, 0, bom.length);
+        System.arraycopy(body, 0, utf16Bytes, bom.length, body.length);
+        Files.write(utf16, utf16Bytes);
+
+        Path bin = dir.resolve("late_nul.bin");
+        byte[] binBytes = new byte[9000];
+        Arrays.fill(binBytes, (byte) 'a');
+        System.arraycopy("MAP".getBytes(StandardCharsets.US_ASCII), 0, binBytes, 0, 3);
+        binBytes[8500] = 0;
+        Files.write(bin, binBytes);
+
+        List<FileSearch.TermFileMatch> specialRes = FileSearch.count(dir, FileSearch.SearchOptions.ofKeywords("MAP"));
+        Set<String> matchedNames = specialRes.stream().map(FileSearch.TermFileMatch::relativePath).collect(Collectors.toSet());
+        assertTrue(matchedNames.contains("utf16.txt"));
+        assertFalse(matchedNames.contains("late_nul.bin"));
+
+        Files.writeString(dir.resolve("1_first.txt"), "hit\nhit\nhit\n", StandardCharsets.UTF_8);
+        Files.writeString(dir.resolve("2_second.txt"), "hit\nhit\n", StandardCharsets.UTF_8);
+        List<FileSearch.TermFileMatch> budgetSeq = FileSearch.searchTerms(
+                dir,
+                FileSearch.SearchOptions.defaults().withExtensions(Set.of("txt")).withMaxLines(2).withParallel(false),
+                List.of(FileSearch.TermQuery.of("hit")),
+                FileSearch.MatchMode.CONTENT,
+                5);
+        List<FileSearch.TermFileMatch> budgetPar = FileSearch.searchTerms(
+                dir,
+                FileSearch.SearchOptions.defaults().withExtensions(Set.of("txt")).withMaxLines(2).withParallel(true),
+                List.of(FileSearch.TermQuery.of("hit")),
+                FileSearch.MatchMode.CONTENT,
+                5);
+        assertEquals(2, budgetSeq.size());
+        assertEquals(budgetSeq, budgetPar);
+        assertEquals(2, budgetSeq.get(0).lines().size());
+        assertEquals(3L, budgetSeq.get(0).totalMatchedLines());
+        assertEquals(0, budgetSeq.get(1).lines().size());
+        assertEquals(2L, budgetSeq.get(1).totalMatchedLines());
+        assertEquals(2L, budgetSeq.get(1).termCounts().get(0).matchCount());
+    }
+
+    @Test
+    void countAndSearchTerms_loneCrAndStreamingNulAndSingleFileGrep_consistent(@TempDir Path dir) throws IOException {
+        Path loneCr = dir.resolve("lone_cr.txt");
+        Files.writeString(loneCr, "alpha\rbeta alpha\rgamma\r", StandardCharsets.UTF_8);
+        List<FileSearch.TermQuery> queries = List.of(FileSearch.TermQuery.of("alpha"));
+        List<FileSearch.TermFileMatch> crWhole = FileSearch.searchTerms(
+                loneCr, FileSearch.SearchOptions.defaults().withInlineReadLimit(0), queries, FileSearch.MatchMode.CONTENT, 0);
+        List<FileSearch.TermFileMatch> crStream = FileSearch.searchTerms(
+                loneCr, FileSearch.SearchOptions.defaults().withInlineReadLimit(5), queries, FileSearch.MatchMode.CONTENT, 0);
+        assertEquals(crWhole.get(0).totalMatchedLines(), crStream.get(0).totalMatchedLines());
+        assertEquals(crWhole.get(0).lines(), crStream.get(0).lines());
+
+        List<FileSearch.TermFileMatch> crRegexWhole = FileSearch.count(loneCr, FileSearch.SearchOptions.ofRegex("^beta").withInlineReadLimit(0));
+        List<FileSearch.TermFileMatch> crRegexStream = FileSearch.count(loneCr, FileSearch.SearchOptions.ofRegex("^beta").withInlineReadLimit(5));
+        assertEquals(1L, crRegexWhole.get(0).totalMatchedLines());
+        assertEquals(crRegexWhole.get(0).totalMatchedLines(), crRegexStream.get(0).totalMatchedLines());
+
+        Path bin = dir.resolve("stream_late_nul.bin");
+        byte[] binBytes = new byte[9000];
+        Arrays.fill(binBytes, (byte) 'a');
+        System.arraycopy("MAP".getBytes(StandardCharsets.US_ASCII), 0, binBytes, 0, 3);
+        binBytes[8500] = 0;
+        Files.write(bin, binBytes);
+        assertTrue(FileSearch.count(bin, FileSearch.SearchOptions.ofKeywords("MAP").withInlineReadLimit(1024)).isEmpty());
+
+        List<FileSearch.FileMatch> singleGrep = FileSearch.grep(loneCr, FileSearch.SearchOptions.ofKeywords("beta").withIncludeGlobs(Set.of("*.txt")));
+        assertEquals(1, singleGrep.size());
+        assertEquals("lone_cr.txt", singleGrep.get(0).relativePath());
+    }
+
+    @Test
+    void searchTerms_interruptedThread_throwsIllegalStateException(@TempDir Path dir) throws IOException {
+        Path f = dir.resolve("a.txt");
+        Files.writeString(f, "hello\n", StandardCharsets.UTF_8);
+        Thread.currentThread().interrupt();
+        try {
+            assertThrows(IllegalStateException.class, () -> FileSearch.searchTerms(
+                    dir, FileSearch.SearchOptions.defaults().withParallel(false),
+                    List.of(FileSearch.TermQuery.of("hello")), FileSearch.MatchMode.COUNT_ONLY, 0));
+        } finally {
+            Thread.interrupted();
+        }
+        Thread.currentThread().interrupt();
+        try {
+            assertThrows(IllegalStateException.class, () -> FileSearch.searchTerms(
+                    dir, FileSearch.SearchOptions.defaults().withParallel(true),
+                    List.of(FileSearch.TermQuery.of("hello")), FileSearch.MatchMode.COUNT_ONLY, 0));
+        } finally {
+            Thread.interrupted();
+        }
     }
 }

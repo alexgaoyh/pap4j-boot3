@@ -27,6 +27,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -39,6 +40,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -67,6 +69,12 @@ public final class FileSearch {
     private static final Logger log = LoggerFactory.getLogger(FileSearch.class);
 
     private static final int BINARY_PROBE_BYTES = 8192;
+
+    private static final int SHORT_ASCII_WORD_MAX_LEN = 4;
+
+    private static final int ASCII_MAX = 127;
+
+    private static final int ASCII_TABLE_SIZE = 128;
 
     private FileSearch() {
     }
@@ -157,6 +165,16 @@ public final class FileSearch {
          */
         public static SearchOptions ofRegex(Pattern pattern) {
             return new SearchOptions(null, pattern, null, null, null,
+                    false, false, true, true, 0, 0, 0, DEFAULT_INLINE_READ_LIMIT, DEFAULT_MAX_LINES, true);
+        }
+
+        /**
+         * 构造仅包含默认路径/读取策略的检索选项（不预设 keywords 或 regex，供 {@code findFiles}/{@code searchTerms} 使用）。
+         *
+         * @return 默认检索选项
+         */
+        public static SearchOptions defaults() {
+            return new SearchOptions(null, null, null, null, null,
                     false, false, true, true, 0, 0, 0, DEFAULT_INLINE_READ_LIMIT, DEFAULT_MAX_LINES, true);
         }
 
@@ -385,6 +403,185 @@ public final class FileSearch {
     }
 
     /**
+     * 多词检索输出模式。
+     */
+    public enum MatchMode {
+        /**
+         * 仅返回命中的文件路径（首个命中或集齐必含词即短路停止扫描，不统计次数也不收集行文本）。
+         */
+        FILES_ONLY,
+        /**
+         * 仅返回各文件及各词组的完整命中行数/总次数统计（不收集行文本，不受 {@code maxLines} 早停截断）。
+         */
+        COUNT_ONLY,
+        /**
+         * 返回完整统计信息与预算范围内的命中行（含每行命中的词组索引）。
+         */
+        CONTENT
+    }
+
+    /**
+     * 词边界校验策略。
+     */
+    public enum WordBoundary {
+        /**
+         * 纯子串匹配，不做词边界校验。
+         */
+        NONE,
+        /**
+         * 字母数字边界：要求命中前后字符均不为 {@code [A-Za-z0-9]}（下划线 {@code _} 视为分隔符）。
+         * 适合拦截 {@code void}/{@code format} 里的短词误伤，同时允许 {@code LIST} 命中 {@code LIST_JOIN}。
+         */
+        ALNUM,
+        /**
+         * 传统标识符边界：要求命中前后字符均不为 {@code [A-Za-z0-9_]}（对齐正则 {@code \b}）。
+         */
+        IDENTIFIER
+    }
+
+    /**
+     * 逻辑检索词项（支持同义词/别名归组、按词大小写、词边界与必含共现约束）。
+     *
+     * @param label         逻辑词名（用于统计结果归属展示）
+     * @param patterns      实际参与匹配的模式串集合（同组任一命中即归属到该 {@code label}，同行只计 1 行）
+     * @param caseSensitive 是否区分大小写
+     * @param boundary      词边界策略
+     * @param required      是否为必含词（{@code true} 表示文件必须命中该词才会被收录，即 {@code AND} 约束）
+     */
+    public record TermQuery(
+            String label,
+            List<String> patterns,
+            boolean caseSensitive,
+            WordBoundary boundary,
+            boolean required) {
+
+        /**
+         * 校验并规范化词项参数。
+         */
+        public TermQuery {
+            if (label == null || label.isEmpty()) {
+                throw new IllegalArgumentException("TermQuery label 不能为空");
+            }
+            if (patterns == null || patterns.isEmpty()) {
+                throw new IllegalArgumentException("TermQuery patterns 不能为空");
+            }
+            Set<String> cleaned = new LinkedHashSet<>(patterns.size());
+            for (String p : patterns) {
+                if (p != null && !p.isEmpty()) {
+                    cleaned.add(p);
+                }
+            }
+            if (cleaned.isEmpty()) {
+                throw new IllegalArgumentException("TermQuery patterns 至少需包含一个非空模式串");
+            }
+            patterns = List.copyOf(cleaned);
+            boundary = (boundary != null) ? boundary : WordBoundary.NONE;
+        }
+
+        /**
+         * 构造区分大小写、无词边界、非必含的普通检索词。
+         *
+         * @param term 检索词
+         * @return 逻辑检索词项
+         */
+        public static TermQuery of(String term) {
+            return of(term, true, WordBoundary.NONE, false);
+        }
+
+        /**
+         * 构造单模式检索词。
+         *
+         * @param term          检索词
+         * @param caseSensitive 是否区分大小写
+         * @param boundary      词边界策略
+         * @param required      是否必含
+         * @return 逻辑检索词项
+         */
+        public static TermQuery of(String term, boolean caseSensitive, WordBoundary boundary, boolean required) {
+            return new TermQuery(term, Collections.singletonList(term), caseSensitive, boundary, required);
+        }
+
+        /**
+         * 构造带同义词/别名的检索词组（同组任意变体命中均计入同一 {@code label}）。
+         *
+         * @param label         逻辑词名
+         * @param patterns      同义词/变体列表
+         * @param caseSensitive 是否区分大小写
+         * @param boundary      词边界策略
+         * @param required      是否必含
+         * @return 逻辑检索词项
+         */
+        public static TermQuery ofAliases(String label, List<String> patterns,
+                                          boolean caseSensitive, WordBoundary boundary, boolean required) {
+            return new TermQuery(label, patterns, caseSensitive, boundary, required);
+        }
+
+        /**
+         * 智能构造单模式检索词：对纯 ASCII 且长度不超过 4 的短词自动启用 {@link WordBoundary#ALNUM}，其余关闭词边界。
+         *
+         * @param term          检索词
+         * @param caseSensitive 是否区分大小写
+         * @param required      是否必含
+         * @return 逻辑检索词项
+         */
+        public static TermQuery smart(String term, boolean caseSensitive, boolean required) {
+            WordBoundary wb = isShortAscii(term) ? WordBoundary.ALNUM : WordBoundary.NONE;
+            return of(term, caseSensitive, wb, required);
+        }
+
+        private static boolean isShortAscii(String term) {
+            if (term == null || term.isEmpty() || term.length() > SHORT_ASCII_WORD_MAX_LEN) {
+                return false;
+            }
+            for (int i = 0; i < term.length(); i++) {
+                if (term.charAt(i) > ASCII_MAX) {
+                    return false;
+                }
+            }
+            return true;
+        }
+    }
+
+    /**
+     * 单个逻辑词项在单文件内的命中统计。
+     *
+     * @param label      逻辑词名
+     * @param lineCount  命中行数（同组变体命中同一行仅计 1 行）
+     * @param matchCount 总命中次数（按出现位置计数、允许重叠匹配，如 {@code "aa"} 在 {@code "aaa"} 中计 2 次）
+     */
+    public record TermCount(String label, long lineCount, long matchCount) {
+    }
+
+    /**
+     * 带词组归属的命中行。
+     *
+     * @param lineNumber          行号（1-based）
+     * @param text                该行文本（不含行尾换行符）
+     * @param matchedGroupIndices 命中本行的词项索引列表（对应入参 {@code List&lt;TermQuery&gt;} 下标）
+     */
+    public record TermLineMatch(long lineNumber, String text, List<Integer> matchedGroupIndices) {
+    }
+
+    /**
+     * 多词/统计检索的单文件命中结果。
+     *
+     * @param file              命中的文件路径
+     * @param relativePath      相对路径（统一以 '/' 分隔；单文件检索时为文件名）
+     * @param size              文件字节大小
+     * @param totalMatchedLines 该文件去重后的命中总行数（不受行样本截断影响）
+     * @param termCounts        各逻辑词项的完整命中统计列表（{@link MatchMode#FILES_ONLY} 时为空）
+     * @param lines             预算范围内保留的命中行列表（仅 {@link MatchMode#CONTENT} 填充）
+     */
+    public record TermFileMatch(
+            Path file,
+            String relativePath,
+            long size,
+            long totalMatchedLines,
+            List<TermCount> termCounts,
+            List<TermLineMatch> lines) {
+    }
+
+    /**
      * 只发现符合条件的文件路径，不做关键词/正则内容匹配（仅按路径与属性过滤，
      * skipBinary 开启时会探测文件头以判定二进制）。
      * 对标 {@code rg --files}；默认行为差异：本方法默认不遵循 .gitignore、默认跳过二进制文件。
@@ -446,6 +643,88 @@ public final class FileSearch {
             matches = parallelProcess(candidates, p -> scanFile(p, root, opts, matcher));
         }
         return truncateToBudget(sortByCandidateOrder(matches, candidates), opts.maxLines());
+    }
+
+    /**
+     * 统计命中次数（对标 {@code rg -c}，其中 {@code matchCount} 按出现位置计数、允许重叠匹配），返回每个命中文件及各词的命中行数与总次数。
+     * <p>
+     * 仅统计不构造行文本，且不受 {@link SearchOptions#maxLines()} 早停截断，确保全库统计准确；
+     * 复用 {@link SearchOptions} 的关键词/正则、路径过滤、编码/二进制判定与并发设置。
+     * <p>
+     * 语义说明：多关键词时 {@code termCounts} 按关键词字典序排列；正则模式下统一按行匹配（不支持跨行正则）。
+     *
+     * @param root 检索根目录或单文件路径
+     * @param opts 检索选项（必须提供 {@link SearchOptions#keywords()} 或 {@link SearchOptions#regex()}）
+     * @return 命中文件统计列表，按候选遍历顺序排列
+     * @throws IOException           目录或文件读取失败时抛出
+     * @throws IllegalStateException 文件检索被中断时抛出
+     */
+    public static List<TermFileMatch> count(Path root, SearchOptions opts) throws IOException {
+        Objects.requireNonNull(root, "root");
+        Objects.requireNonNull(opts, "opts");
+        if (opts.regex() != null) {
+            return countByRegex(root, opts, opts.regex());
+        }
+        Set<String> keywords = opts.keywords();
+        if (keywords != null && !keywords.isEmpty()) {
+            List<String> sorted = new ArrayList<>(keywords);
+            Collections.sort(sorted);
+            List<TermQuery> queries = new ArrayList<>(sorted.size());
+            for (String kw : sorted) {
+                queries.add(TermQuery.of(kw, opts.caseSensitive(), WordBoundary.NONE, false));
+            }
+            return searchTerms(root, opts, queries, MatchMode.COUNT_ONLY, 0);
+        }
+        throw new IllegalArgumentException("SearchOptions 必须提供 keywords 或 regex 之一");
+    }
+
+    /**
+     * 单遍多词归属检索：一次遍历同时完成多逻辑词项（含别名归组）的词边界匹配、必含共现过滤、
+     * 全文件命中统计与预算内带归属行收集。
+     * <p>
+     * 在 {@link MatchMode#COUNT_ONLY} 与 {@link MatchMode#CONTENT} 下均完整扫描每个文件以保证
+     * {@link TermFileMatch#totalMatchedLines()} 与 {@link TermFileMatch#termCounts()} 精确（{@code matchCount} 按出现位置计数、允许重叠）；
+     * {@link SearchOptions#maxLines()} 与 {@code maxLinesPerFile} 仅限制 {@link TermFileMatch#lines()} 的保留行数。
+     * <p>
+     * 注意：{@code fileFilterOpts} 仅使用路径过滤、编码/二进制判定、并发、流式阈值与全局 {@code maxLines}，
+     * 显式忽略其中的 {@link SearchOptions#keywords()} 与 {@link SearchOptions#regex()}。
+     *
+     * @param root            检索根目录或单文件路径
+     * @param fileFilterOpts  文件过滤与扫描选项（为 null 时使用 {@link SearchOptions#defaults()}）
+     * @param queries         有序逻辑词项列表（至少包含一个词项）
+     * @param mode            检索输出模式（{@link MatchMode#FILES_ONLY} / {@link MatchMode#COUNT_ONLY} / {@link MatchMode#CONTENT}）
+     * @param maxLinesPerFile 单文件最多保留的命中行数（仅 {@link MatchMode#CONTENT} 生效；{@code <= 0} 表示不限单文件行数）
+     * @return 命中文件列表，按候选遍历顺序排列
+     * @throws IOException           目录或文件读取失败时抛出
+     * @throws IllegalStateException 文件检索被中断时抛出
+     */
+    public static List<TermFileMatch> searchTerms(
+            Path root,
+            SearchOptions fileFilterOpts,
+            List<TermQuery> queries,
+            MatchMode mode,
+            int maxLinesPerFile) throws IOException {
+        Objects.requireNonNull(root, "root");
+        Objects.requireNonNull(mode, "mode");
+        List<TermQuery> validated = validateTermQueries(queries);
+        SearchOptions opts = (fileFilterOpts != null) ? fileFilterOpts : SearchOptions.defaults();
+        TermAcMatcher matcher = TermAcMatcher.compile(validated);
+        List<Path> candidates = collectCandidates(root, opts);
+        if (!opts.parallel()) {
+            int perFileCap = resolvePerFileLineCap(mode, maxLinesPerFile, opts.maxLines());
+            List<TermFileMatch> matches = scanCandidatesSequential(candidates, root, opts, matcher, mode, perFileCap);
+            return sortTermMatchesByCandidateOrder(matches, candidates);
+        }
+        if (mode == MatchMode.CONTENT && opts.maxLines() > 0) {
+            List<TermFileMatch> counted = parallelProcess(candidates,
+                    p -> scanFileTerms(p, root, opts, matcher, MatchMode.COUNT_ONLY, 0));
+            List<TermFileMatch> sorted = sortTermMatchesByCandidateOrder(counted, candidates);
+            return hydrateParallelContentLines(sorted, root, opts, matcher, maxLinesPerFile);
+        }
+        int perFileCap = resolvePerFileLineCap(mode, maxLinesPerFile, opts.maxLines());
+        List<TermFileMatch> matches = parallelProcess(candidates,
+                p -> scanFileTerms(p, root, opts, matcher, mode, perFileCap));
+        return sortTermMatchesByCandidateOrder(matches, candidates);
     }
 
     /**
@@ -765,16 +1044,24 @@ public final class FileSearch {
     private static <T> List<T> parallelProcess(List<Path> candidates, FileProcessor<T> processor) {
         ThreadPoolExecutor pool = searchExecutor();
         List<T> results = Collections.synchronizedList(new ArrayList<>());
+        AtomicReference<RuntimeException> errorRef = new AtomicReference<>();
         CountDownLatch latch = new CountDownLatch(candidates.size());
         for (Path p : candidates) {
             pool.execute(() -> {
                 try {
+                    if (Thread.currentThread().isInterrupted()) {
+                        errorRef.compareAndSet(null, new IllegalStateException("文件检索被中断"));
+                        return;
+                    }
                     T r = processor.apply(p);
                     if (r != null) {
                         results.add(r);
                     }
                 } catch (IOException e) {
                     log.error("处理文件失败: {}", p, e);
+                } catch (RuntimeException e) {
+                    log.error("[FileSearch-Parallel] 处理文件异常（将在主线程重抛）: {}", p, e);
+                    errorRef.compareAndSet(null, e);
                 } finally {
                     latch.countDown();
                 }
@@ -786,6 +1073,10 @@ public final class FileSearch {
             Thread.currentThread().interrupt();
             log.error("文件检索被中断", e);
             throw new IllegalStateException("文件检索被中断", e);
+        }
+        RuntimeException firstError = errorRef.get();
+        if (firstError != null) {
+            throw firstError;
         }
         return results;
     }
@@ -1249,7 +1540,7 @@ public final class FileSearch {
                 return null;
             }
             List<LineMatch> lines = toLineMatches(content, offsets, opts.contextLines());
-            String rel = root.relativize(file).toString().replace('\\', '/');
+            String rel = formatRelativePath(root, file);
             return new FileMatch(file, rel, bytes.length, lines);
         } catch (IOException e) {
             log.error("跳过无法读取的文件: {}", file, e);
@@ -1350,7 +1641,7 @@ public final class FileSearch {
                     }
                 }
             }
-            String rel = root.relativize(file).toString().replace('\\', '/');
+            String rel = formatRelativePath(root, file);
             return new FileMatch(file, rel, Files.size(file), lines);
         } catch (IOException e) {
             log.error("跳过无法读取的文件: {}", file, e);
@@ -1653,14 +1944,14 @@ public final class FileSearch {
         if (filters.isEmpty()) {
             return false;
         }
-        Path rel = root.relativize(p);
-        Path name = rel.getFileName();
+        Path rel = root.equals(p) ? p.getFileName() : root.relativize(p);
+        Path name = (rel != null) ? rel.getFileName() : null;
         for (GlobFilter f : filters) {
             if (f.nameOnly()) {
                 if (name != null && f.matcher().matches(name)) {
                     return true;
                 }
-            } else if (f.matcher().matches(rel)) {
+            } else if (rel != null && f.matcher().matches(rel)) {
                 return true;
             }
         }
@@ -1682,6 +1973,693 @@ public final class FileSearch {
         String name = file.getFileName().toString();
         int dot = name.lastIndexOf('.');
         return dot < 0 ? "" : name.substring(dot + 1).toLowerCase(Locale.ROOT);
+    }
+
+    private static List<TermQuery> validateTermQueries(List<TermQuery> queries) {
+        if (queries == null || queries.isEmpty()) {
+            throw new IllegalArgumentException("queries 不能为空");
+        }
+        List<TermQuery> out = new ArrayList<>(queries.size());
+        for (TermQuery q : queries) {
+            if (q == null) {
+                throw new IllegalArgumentException("queries 不能包含 null 元素");
+            }
+            out.add(q);
+        }
+        return out;
+    }
+
+    private static List<TermFileMatch> countByRegex(Path root, SearchOptions opts, Pattern regex) throws IOException {
+        List<Path> candidates = collectCandidates(root, opts);
+        List<TermFileMatch> matches;
+        if (!opts.parallel()) {
+            matches = new ArrayList<>(candidates.size());
+            for (Path p : candidates) {
+                if (Thread.currentThread().isInterrupted()) {
+                    throw new IllegalStateException("文件检索被中断");
+                }
+                TermFileMatch m = scanFileRegexCount(p, root, opts, regex);
+                if (m != null) {
+                    matches.add(m);
+                }
+            }
+        } else {
+            matches = parallelProcess(candidates, p -> scanFileRegexCount(p, root, opts, regex));
+        }
+        return sortTermMatchesByCandidateOrder(matches, candidates);
+    }
+
+    private static int resolvePerFileLineCap(MatchMode mode, int maxLinesPerFile, long globalBudget) {
+        if (mode != MatchMode.CONTENT) {
+            return 0;
+        }
+        int perFile = (maxLinesPerFile <= 0) ? Integer.MAX_VALUE : maxLinesPerFile;
+        if (globalBudget > 0 && globalBudget < perFile) {
+            return (int) globalBudget;
+        }
+        return perFile;
+    }
+
+    private static List<TermFileMatch> scanCandidatesSequential(
+            List<Path> candidates,
+            Path root,
+            SearchOptions opts,
+            TermAcMatcher matcher,
+            MatchMode mode,
+            int perFileCap) {
+        List<TermFileMatch> matches = new ArrayList<>(candidates.size());
+        long remainingGlobal = (mode == MatchMode.CONTENT && opts.maxLines() > 0) ? opts.maxLines() : Long.MAX_VALUE;
+        for (Path p : candidates) {
+            if (Thread.currentThread().isInterrupted()) {
+                throw new IllegalStateException("文件检索被中断");
+            }
+            int fileCap = (remainingGlobal < perFileCap) ? (int) Math.max(0L, remainingGlobal) : perFileCap;
+            TermFileMatch m = scanFileTerms(p, root, opts, matcher, mode, fileCap);
+            if (m != null) {
+                matches.add(m);
+                if (mode == MatchMode.CONTENT && opts.maxLines() > 0) {
+                    remainingGlobal = Math.max(0L, remainingGlobal - m.lines().size());
+                }
+            }
+        }
+        return matches;
+    }
+
+    private static TermFileMatch scanFileRegexCount(Path file, Path root, SearchOptions opts, Pattern regex) {
+        try {
+            long size = Files.size(file);
+            if (!opts.detectCharset() && opts.inlineReadLimit() > 0 && size > opts.inlineReadLimit()) {
+                return countRegexStreaming(file, root, opts, regex, size);
+            }
+            byte[] bytes = Files.readAllBytes(file);
+            if (opts.skipBinary() && isBinary(bytes)) {
+                return null;
+            }
+            String content = decode(bytes, file, opts.detectCharset());
+            return countRegexWholeFile(file, root, bytes.length, content, regex);
+        } catch (IOException e) {
+            log.error("[FileSearch-RegexCount] 跳过无法读取的文件: {}", file, e);
+            return null;
+        }
+    }
+
+    private static TermFileMatch countRegexWholeFile(Path file, Path root, long size, String content, Pattern regex) {
+        long lineCount = 0;
+        long matchCount = 0;
+        Matcher m = regex.matcher(content).useAnchoringBounds(true).useTransparentBounds(false);
+        int start = 0;
+        int len = content.length();
+        while (start < len) {
+            int lineEnd = findLineEnd(content, start, len);
+            m.region(start, lineEnd);
+            long lineHits = 0;
+            while (m.find()) {
+                lineHits++;
+            }
+            if (lineHits > 0) {
+                lineCount++;
+                matchCount += lineHits;
+            }
+            start = advancePastLineBreak(content, lineEnd, len);
+        }
+        if (lineCount == 0) {
+            return null;
+        }
+        List<TermCount> counts = List.of(new TermCount(regex.pattern(), lineCount, matchCount));
+        return new TermFileMatch(file, formatRelativePath(root, file), size, lineCount, counts, Collections.emptyList());
+    }
+
+    private static TermFileMatch countRegexStreaming(Path file, Path root, SearchOptions opts, Pattern regex, long size) throws IOException {
+        if (opts.skipBinary() && isBinaryFile(file)) {
+            return null;
+        }
+        long lineCount = 0;
+        long matchCount = 0;
+        try (BufferedReader reader = openReader(file)) {
+            String line;
+            int no = 0;
+            while ((line = reader.readLine()) != null) {
+                no++;
+                line = stripLeadingBom(line, no);
+                if (opts.skipBinary() && line.indexOf('\u0000') >= 0) {
+                    return null;
+                }
+                Matcher m = regex.matcher(line);
+                long lineHits = 0;
+                while (m.find()) {
+                    lineHits++;
+                }
+                if (lineHits > 0) {
+                    lineCount++;
+                    matchCount += lineHits;
+                }
+            }
+        }
+        if (lineCount == 0) {
+            return null;
+        }
+        List<TermCount> counts = List.of(new TermCount(regex.pattern(), lineCount, matchCount));
+        return new TermFileMatch(file, formatRelativePath(root, file), size, lineCount, counts, Collections.emptyList());
+    }
+
+    private static TermFileMatch scanFileTerms(
+            Path file,
+            Path root,
+            SearchOptions opts,
+            TermAcMatcher matcher,
+            MatchMode mode,
+            int maxLinesPerFile) {
+        try {
+            long size = Files.size(file);
+            if (!opts.detectCharset() && opts.inlineReadLimit() > 0 && size > opts.inlineReadLimit()) {
+                return scanTermsStreaming(file, root, opts, matcher, mode, maxLinesPerFile, size);
+            }
+            return scanTermsWholeFile(file, root, opts, matcher, mode, maxLinesPerFile);
+        } catch (IOException e) {
+            log.error("[FileSearch-Terms] 跳过无法读取的文件: {}", file, e);
+            return null;
+        }
+    }
+
+    private static TermFileMatch scanTermsWholeFile(
+            Path file,
+            Path root,
+            SearchOptions opts,
+            TermAcMatcher matcher,
+            MatchMode mode,
+            int maxLinesPerFile) throws IOException {
+        byte[] bytes = Files.readAllBytes(file);
+        if (opts.skipBinary() && isBinary(bytes)) {
+            return null;
+        }
+        String content = decode(bytes, file, opts.detectCharset());
+        TermScanAccumulator acc = new TermScanAccumulator(matcher, mode, maxLinesPerFile);
+        int start = 0;
+        int len = content.length();
+        long lineNo = 0;
+        while (start < len) {
+            int lineEnd = findLineEnd(content, start, len);
+            lineNo++;
+            matcher.scanSlice(content, start, lineEnd, acc);
+            acc.finishLine(lineNo, content, start, lineEnd);
+            if (acc.canShortCircuitFilesOnly()) {
+                break;
+            }
+            start = advancePastLineBreak(content, lineEnd, len);
+        }
+        return buildTermFileMatch(file, root, bytes.length, matcher, acc, mode);
+    }
+
+    private static int findLineEnd(String content, int start, int len) {
+        for (int i = start; i < len; i++) {
+            char c = content.charAt(i);
+            if (c == '\n' || c == '\r') {
+                return i;
+            }
+        }
+        return len;
+    }
+
+    private static int advancePastLineBreak(String content, int lineEnd, int len) {
+        if (lineEnd >= len) {
+            return len;
+        }
+        if (content.charAt(lineEnd) == '\r' && lineEnd + 1 < len && content.charAt(lineEnd + 1) == '\n') {
+            return lineEnd + 2;
+        }
+        return lineEnd + 1;
+    }
+
+    private static TermFileMatch scanTermsStreaming(
+            Path file,
+            Path root,
+            SearchOptions opts,
+            TermAcMatcher matcher,
+            MatchMode mode,
+            int maxLinesPerFile,
+            long size) throws IOException {
+        if (opts.skipBinary() && isBinaryFile(file)) {
+            return null;
+        }
+        TermScanAccumulator acc = new TermScanAccumulator(matcher, mode, maxLinesPerFile);
+        try (BufferedReader reader = openReader(file)) {
+            String line;
+            int no = 0;
+            while ((line = reader.readLine()) != null) {
+                no++;
+                line = stripLeadingBom(line, no);
+                if (opts.skipBinary() && line.indexOf('\u0000') >= 0) {
+                    return null;
+                }
+                matcher.scanSlice(line, 0, line.length(), acc);
+                acc.finishLine(no, line, 0, line.length());
+                if (acc.canShortCircuitFilesOnly()) {
+                    break;
+                }
+            }
+        }
+        return buildTermFileMatch(file, root, size, matcher, acc, mode);
+    }
+
+    private static String stripLeadingBom(String line, int lineNo) {
+        if (lineNo == 1 && !line.isEmpty() && line.charAt(0) == '\uFEFF') {
+            return line.substring(1);
+        }
+        return line;
+    }
+
+    private static TermFileMatch buildTermFileMatch(
+            Path file,
+            Path root,
+            long size,
+            TermAcMatcher matcher,
+            TermScanAccumulator acc,
+            MatchMode mode) {
+        if (acc.totalMatchedLines == 0 || !acc.allRequiredMatched()) {
+            return null;
+        }
+        String rel = formatRelativePath(root, file);
+        if (mode == MatchMode.FILES_ONLY) {
+            return new TermFileMatch(file, rel, size, acc.totalMatchedLines, Collections.emptyList(), Collections.emptyList());
+        }
+        List<TermCount> counts = acc.buildTermCounts(matcher.groupLabels);
+        List<TermLineMatch> lines = (mode == MatchMode.CONTENT) ? acc.buildLines() : Collections.emptyList();
+        return new TermFileMatch(file, rel, size, acc.totalMatchedLines, counts, lines);
+    }
+
+    private static String formatRelativePath(Path root, Path file) {
+        if (root.equals(file)) {
+            return file.getFileName().toString();
+        }
+        return root.relativize(file).toString().replace('\\', '/');
+    }
+
+    private static List<TermFileMatch> sortTermMatchesByCandidateOrder(List<TermFileMatch> matches, List<Path> candidates) {
+        if (matches.size() <= 1) {
+            return matches;
+        }
+        Map<Path, Integer> order = new HashMap<>(candidates.size() * 2);
+        for (int i = 0; i < candidates.size(); i++) {
+            order.put(candidates.get(i), i);
+        }
+        List<TermFileMatch> sorted = new ArrayList<>(matches);
+        sorted.sort(Comparator.comparingInt(m -> order.getOrDefault(m.file(), Integer.MAX_VALUE)));
+        return sorted;
+    }
+
+    private static List<TermFileMatch> hydrateParallelContentLines(
+            List<TermFileMatch> sorted,
+            Path root,
+            SearchOptions opts,
+            TermAcMatcher matcher,
+            int maxLinesPerFile) {
+        if (sorted.isEmpty()) {
+            return sorted;
+        }
+        List<TermFileMatch> out = new ArrayList<>(sorted.size());
+        long remaining = opts.maxLines();
+        int perFile = (maxLinesPerFile <= 0) ? Integer.MAX_VALUE : maxLinesPerFile;
+        for (TermFileMatch m : sorted) {
+            if (remaining <= 0) {
+                out.add(m);
+                continue;
+            }
+            if (Thread.currentThread().isInterrupted()) {
+                throw new IllegalStateException("文件检索被中断");
+            }
+            int fileCap = (int) Math.min(perFile, remaining);
+            TermFileMatch hydrated = scanFileTerms(m.file(), root, opts, matcher, MatchMode.CONTENT, fileCap);
+            List<TermLineMatch> lines = (hydrated != null) ? hydrated.lines() : Collections.emptyList();
+            if (lines.size() > fileCap) {
+                lines = Collections.unmodifiableList(new ArrayList<>(lines.subList(0, fileCap)));
+            }
+            remaining = Math.max(0L, remaining - lines.size());
+            out.add(new TermFileMatch(m.file(), m.relativePath(), m.size(), m.totalMatchedLines(), m.termCounts(), lines));
+        }
+        return out;
+    }
+
+    private record PatternEntry(
+            String rawPattern,
+            int groupIndex,
+            boolean caseSensitive,
+            WordBoundary boundary) {
+    }
+
+    /**
+     * 支持逻辑词组归属、按词大小写与词边界复核的多模式 Aho-Corasick 自动机。
+     */
+    private static final class TermAcMatcher {
+        private final PatternEntry[] entries;
+        private final List<String> groupLabels;
+        private final int[] requiredGroups;
+        private final boolean foldCase;
+        private final char[][] keys;
+        private final int[][] nextStates;
+        private final int[] fail;
+        private final int[][] matchPatternIds;
+        private final boolean[] isMatch;
+        private final int[] rootAscii = new int[ASCII_TABLE_SIZE];
+
+        private static final class TempTermNode {
+            final Map<Character, TempTermNode> children = new HashMap<>();
+            final List<Integer> patternIds = new ArrayList<>();
+            TempTermNode fail;
+            int id;
+        }
+
+        private TermAcMatcher(
+                PatternEntry[] entries,
+                List<String> groupLabels,
+                int[] requiredGroups,
+                boolean foldCase,
+                List<TempTermNode> allNodes) {
+            this.entries = entries;
+            this.groupLabels = groupLabels;
+            this.requiredGroups = requiredGroups;
+            this.foldCase = foldCase;
+            Arrays.fill(rootAscii, -1);
+            int numStates = allNodes.size();
+            this.keys = new char[numStates][];
+            this.nextStates = new int[numStates][];
+            this.fail = new int[numStates];
+            this.matchPatternIds = new int[numStates][];
+            this.isMatch = new boolean[numStates];
+            flattenStates(allNodes);
+        }
+
+        static TermAcMatcher compile(List<TermQuery> queries) {
+            List<PatternEntry> entryList = new ArrayList<>(queries.size() * 2);
+            List<String> labels = new ArrayList<>(queries.size());
+            IntArrayList requiredList = new IntArrayList(queries.size());
+            boolean foldCase = false;
+            for (int g = 0; g < queries.size(); g++) {
+                TermQuery q = queries.get(g);
+                labels.add(q.label());
+                if (q.required()) {
+                    requiredList.add(g);
+                }
+                if (!q.caseSensitive()) {
+                    foldCase = true;
+                }
+                Set<String> seenInGroup = q.caseSensitive() ? null : new HashSet<>(q.patterns().size() * 2);
+                for (String p : q.patterns()) {
+                    if (seenInGroup != null && !seenInGroup.add(foldLower(p))) {
+                        continue;
+                    }
+                    entryList.add(new PatternEntry(p, g, q.caseSensitive(), q.boundary()));
+                }
+            }
+            PatternEntry[] entries = entryList.toArray(new PatternEntry[0]);
+            TempTermNode root = buildTrie(entries, foldCase);
+            List<TempTermNode> allNodes = buildFailLinks(root);
+            return new TermAcMatcher(entries, Collections.unmodifiableList(labels), toIntArray(requiredList), foldCase, allNodes);
+        }
+
+        private static String foldLower(String s) {
+            StringBuilder sb = new StringBuilder(s.length());
+            for (int i = 0; i < s.length(); i++) {
+                sb.append(Character.toLowerCase(s.charAt(i)));
+            }
+            return sb.toString();
+        }
+
+        private static int[] toIntArray(IntArrayList list) {
+            int[] arr = new int[list.size()];
+            for (int i = 0; i < arr.length; i++) {
+                arr[i] = list.get(i);
+            }
+            return arr;
+        }
+
+        private static TempTermNode buildTrie(PatternEntry[] entries, boolean foldCase) {
+            TempTermNode root = new TempTermNode();
+            for (int pid = 0; pid < entries.length; pid++) {
+                String kw = entries[pid].rawPattern();
+                TempTermNode cur = root;
+                for (int i = 0; i < kw.length(); i++) {
+                    char c = foldCase ? Character.toLowerCase(kw.charAt(i)) : kw.charAt(i);
+                    cur = cur.children.computeIfAbsent(c, k -> new TempTermNode());
+                }
+                cur.patternIds.add(pid);
+            }
+            return root;
+        }
+
+        private static List<TempTermNode> buildFailLinks(TempTermNode root) {
+            List<TempTermNode> allNodes = new ArrayList<>();
+            Queue<TempTermNode> queue = new ArrayDeque<>();
+            root.id = 0;
+            allNodes.add(root);
+            for (TempTermNode child : root.children.values()) {
+                child.fail = root;
+                child.id = allNodes.size();
+                allNodes.add(child);
+                queue.add(child);
+            }
+            while (!queue.isEmpty()) {
+                TempTermNode u = queue.poll();
+                for (Map.Entry<Character, TempTermNode> entry : u.children.entrySet()) {
+                    char ch = entry.getKey();
+                    TempTermNode v = entry.getValue();
+                    v.id = allNodes.size();
+                    allNodes.add(v);
+                    linkFailNode(u, v, ch, root);
+                    queue.add(v);
+                }
+            }
+            return allNodes;
+        }
+
+        private static void linkFailNode(TempTermNode u, TempTermNode v, char ch, TempTermNode root) {
+            TempTermNode f = u.fail;
+            while (f != null && !f.children.containsKey(ch)) {
+                f = f.fail;
+            }
+            v.fail = (f != null) ? f.children.get(ch) : root;
+            if (v.fail != null && !v.fail.patternIds.isEmpty()) {
+                for (int pid : v.fail.patternIds) {
+                    if (!v.patternIds.contains(pid)) {
+                        v.patternIds.add(pid);
+                    }
+                }
+            }
+        }
+
+        private void flattenStates(List<TempTermNode> allNodes) {
+            for (int i = 0; i < allNodes.size(); i++) {
+                TempTermNode node = allNodes.get(i);
+                this.fail[i] = (node.fail != null) ? node.fail.id : 0;
+                if (!node.patternIds.isEmpty()) {
+                    this.isMatch[i] = true;
+                    int[] ids = new int[node.patternIds.size()];
+                    for (int j = 0; j < ids.length; j++) {
+                        ids[j] = node.patternIds.get(j);
+                    }
+                    this.matchPatternIds[i] = ids;
+                }
+                flattenTransitions(i, node);
+            }
+        }
+
+        private void flattenTransitions(int stateId, TempTermNode node) {
+            int childCount = node.children.size();
+            if (childCount == 0) {
+                return;
+            }
+            char[] kArr = new char[childCount];
+            int[] nArr = new int[childCount];
+            int idx = 0;
+            for (Map.Entry<Character, TempTermNode> e : node.children.entrySet()) {
+                char c = e.getKey();
+                int nextId = e.getValue().id;
+                kArr[idx] = c;
+                nArr[idx] = nextId;
+                if (stateId == 0 && c < ASCII_TABLE_SIZE) {
+                    rootAscii[c] = nextId;
+                }
+                idx++;
+            }
+            this.keys[stateId] = kArr;
+            this.nextStates[stateId] = nArr;
+        }
+
+        private int transition(int state, char c) {
+            if (state == 0 && c < ASCII_TABLE_SIZE) {
+                return rootAscii[c];
+            }
+            char[] k = keys[state];
+            if (k != null) {
+                for (int i = 0; i < k.length; i++) {
+                    if (k[i] == c) {
+                        return nextStates[state][i];
+                    }
+                }
+            }
+            return -1;
+        }
+
+        void scanSlice(CharSequence seq, int start, int end, TermScanAccumulator acc) {
+            acc.resetLine();
+            int state = 0;
+            for (int i = start; i < end; i++) {
+                char raw = seq.charAt(i);
+                char c = foldCase ? Character.toLowerCase(raw) : raw;
+                while (state > 0 && transition(state, c) == -1) {
+                    state = fail[state];
+                }
+                int nxt = transition(state, c);
+                state = (nxt != -1) ? nxt : 0;
+                if (isMatch[state]) {
+                    verifyAndRecordHits(seq, start, end, i, matchPatternIds[state], acc);
+                }
+            }
+        }
+
+        private void verifyAndRecordHits(
+                CharSequence seq,
+                int lineStart,
+                int lineEnd,
+                int matchEnd,
+                int[] patternIds,
+                TermScanAccumulator acc) {
+            for (int pid : patternIds) {
+                PatternEntry entry = entries[pid];
+                int matchStart = matchEnd - entry.rawPattern().length() + 1;
+                if (matchStart < lineStart) {
+                    continue;
+                }
+                if (foldCase && entry.caseSensitive() && !matchesExactCase(seq, matchStart, entry.rawPattern())) {
+                    continue;
+                }
+                if (entry.boundary() != WordBoundary.NONE
+                    && !matchesBoundary(seq, lineStart, lineEnd, matchStart, matchEnd, entry.boundary())) {
+                    continue;
+                }
+                acc.recordHit(entry.groupIndex());
+            }
+        }
+
+        private static boolean matchesExactCase(CharSequence seq, int start, String pattern) {
+            for (int i = 0; i < pattern.length(); i++) {
+                if (seq.charAt(start + i) != pattern.charAt(i)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static boolean matchesBoundary(
+                CharSequence seq,
+                int lineStart,
+                int lineEnd,
+                int matchStart,
+                int matchEnd,
+                WordBoundary boundary) {
+            if (matchStart > lineStart && isBoundaryWordChar(seq.charAt(matchStart - 1), boundary)) {
+                return false;
+            }
+            if (matchEnd + 1 < lineEnd && isBoundaryWordChar(seq.charAt(matchEnd + 1), boundary)) {
+                return false;
+            }
+            return true;
+        }
+
+        private static boolean isBoundaryWordChar(char c, WordBoundary boundary) {
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
+                return true;
+            }
+            return boundary == WordBoundary.IDENTIFIER && c == '_';
+        }
+    }
+
+    /**
+     * 单文件多词扫描状态累加器（维护词组级次数、行去重计数、必含词完备性与预算行收集）。
+     */
+    private static final class TermScanAccumulator {
+        private final int groupCount;
+        private final int[] requiredGroups;
+        private final MatchMode mode;
+        private final int maxLinesPerFile;
+        private final long[] matchCounts;
+        private final long[] lineCounts;
+        private final boolean[] lineSeen;
+        private final int[] lineGroups;
+        private final List<TermLineMatch> lines;
+        private int lineGroupCount;
+        private long totalMatchedLines;
+
+        TermScanAccumulator(TermAcMatcher matcher, MatchMode mode, int maxLinesPerFile) {
+            this.groupCount = matcher.groupLabels.size();
+            this.requiredGroups = matcher.requiredGroups;
+            this.mode = mode;
+            this.maxLinesPerFile = maxLinesPerFile;
+            this.matchCounts = new long[groupCount];
+            this.lineCounts = new long[groupCount];
+            this.lineSeen = new boolean[groupCount];
+            this.lineGroups = new int[groupCount];
+            this.lines = (mode == MatchMode.CONTENT) ? new ArrayList<>() : null;
+        }
+
+        void resetLine() {
+            for (int i = 0; i < lineGroupCount; i++) {
+                lineSeen[lineGroups[i]] = false;
+            }
+            lineGroupCount = 0;
+        }
+
+        void recordHit(int groupIndex) {
+            matchCounts[groupIndex]++;
+            if (!lineSeen[groupIndex]) {
+                lineSeen[groupIndex] = true;
+                lineCounts[groupIndex]++;
+                lineGroups[lineGroupCount++] = groupIndex;
+            }
+        }
+
+        void finishLine(long lineNumber, CharSequence seq, int start, int end) {
+            if (lineGroupCount == 0) {
+                return;
+            }
+            totalMatchedLines++;
+            if (mode == MatchMode.CONTENT && lines.size() < maxLinesPerFile) {
+                List<Integer> matchedIndices = new ArrayList<>(lineGroupCount);
+                for (int i = 0; i < lineGroupCount; i++) {
+                    matchedIndices.add(lineGroups[i]);
+                }
+                Collections.sort(matchedIndices);
+                String text = seq.subSequence(start, end).toString();
+                lines.add(new TermLineMatch(lineNumber, text, Collections.unmodifiableList(matchedIndices)));
+            }
+        }
+
+        boolean canShortCircuitFilesOnly() {
+            if (mode != MatchMode.FILES_ONLY || totalMatchedLines == 0) {
+                return false;
+            }
+            return allRequiredMatched();
+        }
+
+        boolean allRequiredMatched() {
+            for (int req : requiredGroups) {
+                if (matchCounts[req] == 0) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        List<TermCount> buildTermCounts(List<String> labels) {
+            List<TermCount> out = new ArrayList<>(groupCount);
+            for (int i = 0; i < groupCount; i++) {
+                out.add(new TermCount(labels.get(i), lineCounts[i], matchCounts[i]));
+            }
+            return Collections.unmodifiableList(out);
+        }
+
+        List<TermLineMatch> buildLines() {
+            return (lines == null || lines.isEmpty()) ? Collections.emptyList() : Collections.unmodifiableList(lines);
+        }
     }
 
     /**
