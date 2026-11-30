@@ -2,6 +2,7 @@ package cn.net.pap.example.spring.ai;
 
 import cn.net.pap.common.core.util.NetworkUtil;
 import cn.net.pap.example.spring.ai.config.AiProperties;
+import cn.net.pap.example.spring.ai.monitor.TokenMonitorOpenAiApi;
 import cn.net.pap.example.spring.ai.tool.AgentTool;
 import cn.net.pap.example.spring.ai.tool.FileSearchTool;
 import org.junit.jupiter.api.Assumptions;
@@ -14,6 +15,7 @@ import org.springframework.ai.chat.memory.ChatMemory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.test.context.SpringBootTest;
+import reactor.core.publisher.Sinks;
 
 import java.net.URI;
 import java.time.Duration;
@@ -22,6 +24,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * <h1>AGENT_EVAL 20 题响应记录与依据文档匹配</h1>
@@ -140,6 +144,16 @@ public class AgentEvaluationTest {
         List<String> summary = new ArrayList<>(QUESTIONS.size());
         int matched = 0;
         int executed = 0;
+        // 工具调用轨迹与计数：按题清空，用于统计 grepContent / readDoc / getOutline / quoteEvidence 次数
+        Sinks.Many<String> activitySink = Sinks.many().unicast().onBackpressureBuffer();
+        List<String> activities = new CopyOnWriteArrayList<>();
+        activitySink.asFlux().subscribe(activities::add);
+        AtomicInteger toolCounter = new AtomicInteger();
+        int totalGrep = 0;
+        int totalRead = 0;
+        int totalReadDocs = 0;
+        int totalOutline = 0;
+        int totalQuote = 0;
         for (int i = 0; i < QUESTIONS.size(); i++) {
             int no = i + 1;
             if (!only.isEmpty() && !only.contains(no)) {
@@ -152,6 +166,8 @@ public class AgentEvaluationTest {
             String chatId = (no == 20) ? "agent-eval-q2" : "agent-eval-q" + no;
             FileSearchTool.EvidenceLedger ledger = new FileSearchTool.EvidenceLedger();
             StringBuilder answer = new StringBuilder();
+            activities.clear();
+            int counterBefore = toolCounter.get();
             long start = System.currentTimeMillis();
             try {
                 agentChatClient.prompt()
@@ -161,7 +177,10 @@ public class AgentEvaluationTest {
                         .stream()
                         .content()
                         .doOnNext(answer::append)
-                        .contextWrite(context -> context.put(AgentTool.EVIDENCE_LEDGER_KEY, ledger))
+                        .contextWrite(context -> context.put(AgentTool.EVIDENCE_LEDGER_KEY, ledger)
+                                .put(AgentTool.ACTIVITY_SINK_KEY, activitySink)
+                                .put(AgentTool.TOOL_CALL_COUNTER_KEY, toolCounter)
+                                .put(TokenMonitorOpenAiApi.CHAT_ID_KEY, "agent-eval-q" + no))
                         .blockLast(Duration.ofSeconds(TIMEOUT_SECONDS));
             } catch (Exception e) {
                 log.error("[AgentEval] #{} 调用失败", no, e);
@@ -183,15 +202,80 @@ public class AgentEvaluationTest {
             log.info("[AgentEval] #{} 预期文档 : {}", no, describe(expectedDocs));
             log.info("[AgentEval] #{} 实际文档 : {}", no, describe(actualDocs));
             log.info("[AgentEval] #{} 匹配结果 : {} {}", no, docMatched ? "✅ 已覆盖预设文档" : "❌ 未覆盖预设文档", diff(expectedDocs, actualDocs));
+            // 工具调用分解：grepContent / readDoc / getOutline / quoteEvidence，readDoc 额外统计实际读取篇数
+            int grepCalls = countActivity(activities, "**[智能体内容精确检索]**");
+            int readCalls = countActivity(activities, "**[智能体文档阅读]**");
+            int readDocs = countReadDocs(activities);
+            int outlineCalls = countActivity(activities, "**[智能体提取文档大纲]**");
+            int quoteCalls = countActivity(activities, "**[智能体原文引用核验]**");
+            int toolCalls = toolCounter.get() - counterBefore;
+            totalGrep += grepCalls;
+            totalRead += readCalls;
+            totalReadDocs += readDocs;
+            totalOutline += outlineCalls;
+            totalQuote += quoteCalls;
+
             log.info("[AgentEval] #{} 耗时     : {} ms / 回答 {} 字符", no, costMs, answer.length());
+            log.info("[AgentEval] #{} 工具调用 : total={} grepContent={} readDoc={} (读取篇数 {}) getOutline={} quoteEvidence={}",
+                    no, toolCalls, grepCalls, readCalls, readDocs, outlineCalls, quoteCalls);
             log.info("[AgentEval] #{} 回答     :\n{}", no, answer);
 
             summary.add("#" + no + " | " + (docMatched ? "✅" : "❌") + " | 预期[" + describe(expectedDocs) + "] | 实际[" + describe(actualDocs) + "] | " + question);
         }
 
         log.info("================ AGENT_EVAL 依据文档匹配汇总（覆盖预设 {}/{}） ================", matched, executed);
+        log.info("[AgentEval][工具汇总] grepContent={} readDoc={} (读取篇数 {}) getOutline={} quoteEvidence={}",
+                totalGrep, totalRead, totalReadDocs, totalOutline, totalQuote);
         summary.forEach(line -> log.info("[AgentEval][汇总] {}", line));
         log.info("=========================================================================");
+    }
+
+    /**
+     * 统计轨迹中某类工具“调用行”的条数（同一次调用还会回一条反馈，不能按反馈计数）。
+     *
+     * @param activities 本次题目累积的活动轨迹
+     * @param marker     工具调用行标记，如 {@code **[智能体内容精确检索]**}
+     * @return 调用次数
+     */
+    private int countActivity(List<String> activities, String marker) {
+        int count = 0;
+        for (String one : activities) {
+            if (one.contains(marker)) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    /**
+     * 统计 readDoc 实际读取的文档篇数（一次调用可传多篇，行内每篇用 `` ` `` 包裹）。
+     *
+     * @param activities 本次题目累积的活动轨迹
+     * @return 读取篇数
+     */
+    private int countReadDocs(List<String> activities) {
+        int docs = 0;
+        for (String one : activities) {
+            if (!one.contains("**[智能体文档阅读]**")) {
+                continue;
+            }
+            int mark = one.indexOf("阅读文档:");
+            if (mark < 0) {
+                continue;
+            }
+            String pathPart = one.substring(mark);
+            int paren = pathPart.indexOf("(");
+            if (paren > 0) {
+                pathPart = pathPart.substring(0, paren);
+            }
+            for (int i = 0; i < pathPart.length(); i++) {
+                if (pathPart.charAt(i) == '`') {
+                    docs++;
+                }
+            }
+            // 每篇路径两侧各一个反引号
+        }
+        return docs / 2;
     }
 
     /**
