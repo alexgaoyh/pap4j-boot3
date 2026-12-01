@@ -18,7 +18,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.HashSet;
+import java.util.Comparator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -48,22 +48,14 @@ public class FileSearchTool implements AgentTool {
      */
     private static final long MAX_GREP_LINES = 30;
 
-    /**
-     * 单次内容检索允许的关键词个数上限
-     */
-    private static final int MAX_GREP_KEYWORDS = 5;
+    /** 单次内容检索总字符上限 / 单行截断上限 */
+    private static final int MAX_GREP_CHARS = 3_600;
+    private static final int MAX_GREP_LINE_CHARS = 400;
 
-    /**
-     * 单个关键词的最大放行行数，避免泛词吃光全局行预算
-     */
-    private static final int MAX_LINES_PER_KEYWORD = 6;
-
-    /**
-     * 命中行前后上下文行数。
-     * <p>取 0：配额按「返回行数」计，命中行 ±1 行会连空行、标题一起占配额
-     * （6 行配额只剩 2~3 条真命中），因此只返回命中行本身。
-     */
-    private static final int CONTEXT_LINES = 0;
+    /** 单文件收集行数上限 / 保底放行行数 / 溢出清单展示篇数上限 */
+    private static final int MAX_SCAN_LINES_PER_FILE = 12;
+    private static final int MIN_LINES_PER_FILE = 4;
+    private static final int MAX_OVERFLOW_FILES = 5;
 
     /**
      * 单次整文档读取最大字符数，防止把一篇长文塞爆上下文
@@ -150,92 +142,122 @@ public class FileSearchTool implements AgentTool {
 
 
     /**
-     * 工具：一次检索 1~5 个关键词/专有名词，返回「未命中清单」+「命中文件、行号、内容」。
+     * 工具：一次检索多个关键词/专有名词，返回「未命中清单」与「按相关度排序的命中片段」。
      * <p>
-     * 合并多个词的原因：模型确认「某能力是否存在」时，原先只能串行试探（一次一个词 = 一轮 LLM 往返，
-     * 全部空手还要多跑 3~5 轮）。一次调用把未命中以清单形式返回，可当场终止探测链。
-     * <p>
-     * 内部逐词调用 {@link FileSearch#grep}，而不是多词一次 OR：逐词隔离才能准确归属「哪个词命中 /
-     * 哪个词未命中」，且每个词独立配额，避免泛词（如 {@code LIST}）吃光全局行预算。
-     * 知识库规模很小，多扫几遍的 I/O 可忽略，真正省下的是 LLM 往返轮次。
+     * 内部单遍调用 {@link FileSearch#searchTerms}：一次遍历即可准确归属「哪个词命中 / 哪个词未命中」，
+     * 短 ASCII 词默认启用词边界保护，并对共现多词的文档优先排序；出口通过自适应单文件行预算、
+     * 单行 {@value #MAX_GREP_LINE_CHARS} 字符截断以及 {@value #MAX_GREP_LINES} 行 /
+     * {@value #MAX_GREP_CHARS} 字符双上限防爆。
      *
-     * @param keywords 1~5 个关键词，用 {@code |} 分隔（单个词直接传），例如 {@code LIST_MAP|lambda|LENGTH}
-     * @return 「未命中清单」+「按文件归组的命中行」
+     * @param keywords 检索关键词，多个词用 {@code |} 分隔，例如 {@code LIST_MAP|lambda|LENGTH}
+     * @return 「未命中清单」+「按相关度排序的命中片段」
      */
-    @Tool(name = "FileSearchTool-grepContent", description = "在知识库中精确检索 1~5 个关键词/专有名词，一次性返回【未命中清单】和【命中文件、行号、内容】。多个同类词（如 LIST_MAP|lambda|LENGTH）请合并成一次调用，不要逐个试探。")
+    @Tool(name = "FileSearchTool-grepContent", description = "在知识库中精确检索关键词/专有名词，一次性返回【未命中清单】和【命中文件、行号、内容】。多个同类词（如 LIST_MAP|lambda|LENGTH）请合并成一次调用，不要逐个试探。")
     public String grepContent(
-            @ToolParam(description = "1~5 个关键词，用 | 分隔，例如 TREE_FLATTEN|LIST_JOIN；单个词直接传") String keywords) {
+            @ToolParam(description = "检索关键词，多个词用 | 分隔，例如 TREE_FLATTEN|LIST_JOIN") String keywords) {
         List<String> words = new ArrayList<>();
         for (String raw : keywords == null ? new String[0] : keywords.split("[|,;，；、\\s]+")) {
             String word = raw.trim();
-            // 单字符关键词噪声太大；忽略大小写去重；超过上限直接丢弃
-            if (word.length() >= 2 && words.size() < MAX_GREP_KEYWORDS
-                && words.stream().noneMatch(word::equalsIgnoreCase)) {
+            // 仅过滤空串并忽略大小写去重，底层单遍扫描不限制关键词数量
+            if (!word.isEmpty() && words.stream().noneMatch(word::equalsIgnoreCase)) {
                 words.add(word);
             }
         }
         if (words.isEmpty()) {
             emitActivity("> ❌ **[检索失败]** 关键词为空\n\n");
-            return "错误：检索关键词不能为空（请传 1~5 个关键词，多个词用 | 分隔）";
+            return "错误：检索关键词不能为空（多个词请用 | 分隔）";
         }
         emitActivity("\n> 🔎 **[智能体内容精确检索]** 检索关键词: "
                      + words.stream().map(w -> "`" + w + "`").collect(Collectors.joining(" / ")) + "\n");
 
-        List<String> misses = new ArrayList<>();
-        Set<String> seenLines = new HashSet<>();
-        StringBuilder hits = new StringBuilder();
-        long budget = MAX_GREP_LINES;
-
+        List<FileSearch.TermQuery> queries = new ArrayList<>(words.size());
         for (String word : words) {
             String mapped = glossaryService.expand(word);
-            boolean isMapped = !mapped.equalsIgnoreCase(word);
-            long quota = Math.min(MAX_LINES_PER_KEYWORD, budget);
-            if (quota <= 0) {
+            FileSearch.TermQuery primary = FileSearch.TermQuery.smart(word, false, false);
+            FileSearch.WordBoundary wb = primary.boundary() == FileSearch.WordBoundary.ALNUM
+                    && FileSearch.TermQuery.smart(mapped, false, false).boundary() == FileSearch.WordBoundary.ALNUM
+                    ? FileSearch.WordBoundary.ALNUM : FileSearch.WordBoundary.NONE;
+            queries.add(mapped.equalsIgnoreCase(word) ? primary
+                    : FileSearch.TermQuery.ofAliases(word + "（含关联词 " + mapped + "）",
+                            List.of(word, mapped), false, wb, false));
+        }
+        try {
+            List<FileSearch.TermFileMatch> matches = FileSearch.searchTerms(
+                    sandboxRoot, FileSearch.SearchOptions.defaults().withMaxLines(0),
+                    queries, FileSearch.MatchMode.CONTENT, MAX_SCAN_LINES_PER_FILE);
+            Set<String> hitLabels = matches.stream().flatMap(m -> m.termCounts().stream())
+                    .filter(tc -> tc.matchCount() > 0).map(FileSearch.TermCount::label).collect(Collectors.toSet());
+            List<String> misses = queries.stream().map(FileSearch.TermQuery::label)
+                    .filter(l -> !hitLabels.contains(l)).toList();
+            emitActivity("> 📄 **[检索反馈]** 命中 " + (queries.size() - misses.size()) + "/" + queries.size()
+                         + " 个关键词，命中文件 " + matches.size() + " 篇，未命中 " + misses.size() + " 个\n\n");
+            return renderGrepResults(misses, matches);
+        } catch (IOException e) {
+            log.error("[FileSearchTool] 内容检索失败, keywords: {}", words, e);
+            emitActivity("> ❌ **[检索异常]** " + e.getMessage() + "\n\n");
+            return "检索异常: " + e.getMessage();
+        }
+    }
+
+    /** 渲染多词检索结果（预留 Phase 2 会话内去重钩子：后续可经 {@link #getCurrentLedger()} 过滤已返回文档/行号）。 */
+    private static String renderGrepResults(List<String> misses, List<FileSearch.TermFileMatch> matches) {
+        StringBuilder out = new StringBuilder(1024);
+        out.append("### 未命中（").append(misses.size()).append(" 个）\n")
+           .append(misses.isEmpty() ? "（无，本次检索的关键词均有命中）"
+                   : misses.stream().map(m -> "- " + m).collect(Collectors.joining("\n")))
+           .append("\n\n");
+        if (matches.isEmpty()) {
+            return out.toString();
+        }
+        List<FileSearch.TermFileMatch> sorted = matches.stream()
+                .sorted(Comparator.<FileSearch.TermFileMatch>comparingInt(
+                                m -> (int) m.termCounts().stream().filter(tc -> tc.matchCount() > 0).count()).reversed()
+                        .thenComparing(Comparator.comparingLong(FileSearch.TermFileMatch::totalMatchedLines).reversed())
+                        .thenComparingLong(FileSearch.TermFileMatch::size)
+                        .thenComparing(FileSearch.TermFileMatch::relativePath))
+                .toList();
+        int perFileCap = Math.max(MIN_LINES_PER_FILE,
+                Math.min(MAX_SCAN_LINES_PER_FILE, (int) (MAX_GREP_LINES / sorted.size())));
+        long usedLines = 0;
+        int overflowIndex = sorted.size();
+        for (int i = 0; i < sorted.size(); i++) {
+            if (usedLines >= MAX_GREP_LINES || out.length() >= MAX_GREP_CHARS) {
+                overflowIndex = i;
                 break;
             }
-            try {
-                List<FileSearch.FileMatch> matches = FileSearch.grep(sandboxRoot,
-                        FileSearch.SearchOptions.ofKeywords(isMapped ? new String[]{word, mapped} : new String[]{word})
-                                .withCaseSensitive(false)
-                                .withContextLines(CONTEXT_LINES)
-                                .withMaxLines(quota));
-                StringBuilder block = new StringBuilder();
-                int matched = 0;
-                int added = 0;
-                for (FileSearch.FileMatch fileMatch : matches) {
-                    String relative = sandboxRoot.relativize(fileMatch.file()).toString().replace('\\', '/');
-                    StringBuilder fileBlock = new StringBuilder();
-                    for (FileSearch.LineMatch line : fileMatch.lines()) {
-                        matched++;
-                        // 同一行可能被多个关键词命中，跨词去重，避免重复输出、重复占预算
-                        if (!seenLines.add(relative + "#" + line.lineNumber())) {
-                            continue;
-                        }
-                        fileBlock.append("L").append(line.lineNumber()).append(": ").append(line.text()).append("\n");
-                        added++;
-                    }
-                    if (fileBlock.length() > 0) {
-                        block.append("### 文件: ").append(relative).append("\n").append(fileBlock).append("\n");
-                    }
-                }
-                if (matched == 0) {
-                    misses.add(word + (isMapped ? "（含关联词 " + mapped + "）" : ""));
-                } else {
-                    hits.append(block);
-                    budget -= added;
-                }
-            } catch (IOException e) {
-                log.error("[FileSearchTool] 内容检索失败, keyword: {}", word, e);
-                misses.add(word + "（检索异常）");
+            usedLines += appendSnippetBlock(out, sorted.get(i), Math.min(perFileCap, MAX_GREP_LINES - usedLines));
+        }
+        if (overflowIndex < sorted.size()) {
+            int totalOverflow = sorted.size() - overflowIndex;
+            int shown = Math.min(totalOverflow, MAX_OVERFLOW_FILES);
+            out.append("### 其余命中文件（共 ").append(totalOverflow).append(" 篇）\n");
+            for (int i = overflowIndex; i < overflowIndex + shown; i++) {
+                out.append("- `").append(sorted.get(i).relativePath()).append("`\n");
+            }
+            if (totalOverflow > shown) {
+                out.append("- ...其余 ").append(totalOverflow - shown).append(" 篇已省略，请补充关键词重新检索\n");
             }
         }
+        return out.toString();
+    }
 
-        emitActivity("> 📄 **[检索反馈]** 命中 " + (words.size() - misses.size()) + "/" + words.size()
-                     + " 个关键词，未命中 " + misses.size() + " 个\n\n");
-        return "### 未命中（" + misses.size() + " 个）\n"
-               + (misses.isEmpty() ? "（无，本次检索的关键词均有命中）"
-                : misses.stream().map(m -> "- " + m).collect(Collectors.joining("\n")))
-               + "\n\n" + hits;
+    /** 输出单篇文档的高相关命中行片段（优先多词共现行，按原始行号升序）。 */
+    private static long appendSnippetBlock(StringBuilder out, FileSearch.TermFileMatch m, long lineLimit) {
+        List<FileSearch.TermLineMatch> picked = m.lines().stream()
+                .sorted(Comparator.<FileSearch.TermLineMatch>comparingInt(l -> l.matchedGroupIndices().size()).reversed()
+                        .thenComparingLong(FileSearch.TermLineMatch::lineNumber))
+                .limit(Math.max(1, lineLimit))
+                .sorted(Comparator.comparingLong(FileSearch.TermLineMatch::lineNumber))
+                .toList();
+        out.append("### 文件: ").append(m.relativePath()).append("\n");
+        for (FileSearch.TermLineMatch line : picked) {
+            String text = line.text().length() > MAX_GREP_LINE_CHARS
+                    ? line.text().substring(0, MAX_GREP_LINE_CHARS) + "... [truncated]"
+                    : line.text();
+            out.append("L").append(line.lineNumber()).append(": ").append(text).append("\n");
+        }
+        out.append("\n");
+        return picked.size();
     }
 
     /**
