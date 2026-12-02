@@ -37,6 +37,25 @@ import java.util.stream.Collectors;
  *   <li>{@code getOutline}：标题大纲，低成本建立长文结构</li>
  *   <li>{@code quoteEvidence}：原文引用硬校验，构成 Guardrail 核验链</li>
  * </ul>
+ * <p>
+ * <strong>已知边界与后续待演进问题（Phase 2+）：</strong>
+ * <ol>
+ *   <li><strong>Token 与工具往返开销尚未收敛</strong>：当前仍需经历
+ *       {@code grepContent} 查片段 -&gt; {@code readDoc} 读正文两段式调用，且暂未接入·
+ *       {@code getCurrentLedger()} 做会话内已读去重，多轮对话下上下文与调用轮次未明显下降。</li>
+ *   <li><strong>解除 1~5 词上限后的泛词扩散隐忧</strong>：模型单次可能拼入过多宽泛 OR 词
+ *       （如单次 8~12 词），使命中文件面扩大并诱发额外的 {@code readDoc} / {@code getOutline} 试探。</li>
+ *   <li><strong>大库深水区瓶颈与外部索引红线</strong>：当前仅在工具出口加了 30 行 / 3,600 字 /
+ *       400 字单行截断 / 5 篇溢出清单的防爆护栏，{@link FileSearch#searchTerms} 底层仍有明显局限：
+ *     <ul>
+ *       <li><em>内存 GC / OOM 与全盘 I/O 弊端</em>：全量命中的 {@code TermFileMatch} 仍先装入 {@code List} 再全局排序，存在堆内存膨胀与 OOM 风险；
+ *           且无索引实时扫盘的时间复杂度为 {@code O(总字节数)}，百万级文件下磁盘 I/O 延迟不可消除，不适合在 {@code pap4j-common-core} 内继续堆砌外部排序/磁盘 KV 轮子。
+ *           当语料跨入十万～百万级或需要全量有序深分页时，应直接在工具层切换为外部倒排索引支持（单机嵌入式首选 <strong>Apache Lucene</strong>，分布式复用 {@code pap4j-boot3-starters-elasticsearch}）；</li>
+ *       <li><em>超长文件前 N 行采样盲区</em>：受限于单文件前 {@code MAX_SCAN_LINES_PER_FILE}（12）行采样，前序被高频词占满时靠后章节的高共现行无法进入样本；</li>
+ *       <li><em>溢出文件续查低效</em>：第 6 篇之后的溢出文档仅提示路径清单，仍需模型换更细关键词重新全盘扫描。</li>
+ *     </ul>
+ *   </li>
+ * </ol>
  */
 @Component
 public class FileSearchTool implements AgentTool {
