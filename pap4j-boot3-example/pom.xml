@@ -36,6 +36,7 @@
         <module>pap4j-boot3-example-spring-ai</module>
         <module>pap4j-boot3-example-nginx</module>
         <module>pap4j-boot3-example-baidupan</module>
+        <module>pap4j-boot3-example-ports-adapters</module>
     </modules>
 
     <properties>

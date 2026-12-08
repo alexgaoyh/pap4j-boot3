@@ -1,0 +1,10 @@
+server:
+  port: 8091
+
+spring:
+  application:
+    name: pap4j-boot3-example-ports-adapters
+
+logging:
+  level:
+    cn.net.pap.example.portsadapters: DEBUG
