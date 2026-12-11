@@ -1,26 +1,51 @@
-package cn.net.pap.common.datastructure.ip;
+package cn.net.pap.common.core.util;
 
 import java.math.BigInteger;
 import java.net.Inet4Address;
 import java.net.Inet6Address;
 import java.net.InetAddress;
 import java.net.UnknownHostException;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
 /**
- * IP 地址内网判断工具类。
+ * IP 地址工具类。
  * <p>
- * 支持 IPv4 和 IPv6 地址的内网判断，基于 JDK 原生 API 和私有地址段规则。
- * 适用于服务端内网访问限制、日志分析筛选公网 IP、网络拓扑判断等场景。
+ * 提供两类能力：
  * </p>
+ * <ul>
+ *     <li><b>内网/保留地址判断与地址段匹配</b>：支持 IPv4 与 IPv6，基于 JDK 原生 API 和私有地址段规则，
+ *     适用于服务端内网访问限制、日志分析筛选公网 IP、网络拓扑判断等场景；</li>
+ *     <li><b>客户端真实 IP 解析</b>：按“先校验直连对端是否可信代理、再从右往左取第一个非代理地址”的规则，
+ *     从 {@code X-Forwarded-For} 中还原真实客户端 IP。</li>
+ * </ul>
  *
- * <p>判断规则包括：</p>
+ * <p>内网判断规则包括：</p>
  * <ul>
  *     <li>环回地址（Loopback）：127.0.0.0/8, ::1</li>
  *     <li>链路本地地址（Link-Local）：169.254.0.0/16, fe80::/10</li>
  *     <li>站点本地地址（Site-Local）：10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, fc00::/7</li>
  *     <li>其他保留地址：组播地址、E类保留地址、文档测试地址等</li>
  * </ul>
+ *
+ * <p>客户端真实 IP 解析规则：</p>
+ * <ul>
+ *     <li>对端地址不在可信代理网段内时，转发头一律不采信，直接返回对端地址，避免客户端直连伪造；</li>
+ *     <li>对端可信时，从 {@code X-Forwarded-For} 链最右侧向左扫描，跳过可信代理，
+ *     返回第一个非代理地址，即“离调用方最近的、可被可信代理背书的客户端地址”；</li>
+ *     <li>链中出现无法解析的值时立即回退为对端地址（fail-closed），避免畸形值把取值位置挤偏；</li>
+ *     <li>只解析 {@code X-Forwarded-For}；RFC 7239 的 {@code Forwarded} 头未做解析，
+ *     如需支持可由调用方提取 {@code for=} 参数值后传入；</li>
+ *     <li>支持 {@code 1.2.3.4:5678}、{@code [2001:db8::1]:443}、{@code fe80::1%eth0}、
+ *     {@code ::ffff:1.2.3.4} 等常见写法，返回值统一为不带端口与区域标识的地址；
+ *     IPv6 采用 JDK {@link InetAddress#getHostAddress()} 的展开形式
+ *     （如 {@code 2001:db8:0:0:0:0:0:1}），便于字符串判等与入库。</li>
+ * </ul>
+ * <p><b>注意</b>：真实 IP 解析只影响调用它的业务代码。若希望日志、安全框架、限流等既有依赖
+ * 也拿到真实 IP，需要在请求入口统一改写 {@code getRemoteAddr()}，
+ * 例如 Servlet 的 Filter + HttpServletRequestWrapper，或容器自带的 Valve
+ * （Tomcat 的 RemoteIpValve）；两者不可叠加使用，否则可信代理校验会失去基准。</p>
  *
  * @author
  * @since 17
@@ -31,6 +56,19 @@ public class IpUtil {
      * <p>日志记录器。</p>
      */
     private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(IpUtil.class);
+
+    /**
+     * 默认可信代理网段：回环、私网、链路本地（覆盖 IPv4 与 IPv6）。
+     */
+    public static final List<String> DEFAULT_TRUSTED_PROXIES = List.of(
+            "127.0.0.0/8",
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+            "169.254.0.0/16",
+            "::1/128",
+            "fc00::/7",
+            "fe80::/10");
 
     /**
      * 私有构造方法，防止实例化工具类。
@@ -250,12 +288,33 @@ public class IpUtil {
             }
 
             // 4. 单个 IP 格式：192.168.1.1
-            return targetIp.equals(pattern);
+            return matchSingle(targetIp, pattern);
 
         } catch (UnknownHostException e) {
             log.error("IP 地址段匹配解析失败, targetIp={}, pattern={}", targetIp, pattern, e);
             return false;
         }
+    }
+
+    /**
+     * 单个 IP 匹配。
+     * <p>
+     * 双方均为 IP 字面量时按地址字节比较，避免 IPv6 缩写形式（{@code ::1}）与
+     * 展开形式（{@code 0:0:0:0:0:0:0:1}）不相等的问题；任一方不是字面量时退化为字符串相等。
+     * </p>
+     *
+     * @param targetIp 目标 IP
+     * @param pattern  单个 IP 规则
+     * @return 是否匹配
+     * @throws UnknownHostException IP 解析异常
+     */
+    private static boolean matchSingle(String targetIp, String pattern) throws UnknownHostException {
+        if (!isIpLiteral(targetIp) || !isIpLiteral(pattern)) {
+            return targetIp.equals(pattern);
+        }
+        byte[] targetBytes = InetAddress.getByName(targetIp).getAddress();
+        byte[] patternBytes = InetAddress.getByName(pattern).getAddress();
+        return Arrays.equals(targetBytes, patternBytes);
     }
 
     /**
@@ -381,6 +440,169 @@ public class IpUtil {
         regex = regex.replace("\\d{1,3}", "(?:25[0-5]|2[0-4]\\d|1\\d{2}|[1-9]?\\d)");
 
         return targetIp.matches(regex);
+    }
+
+    /**
+     * <p>按默认可信代理网段解析客户端真实 IP。</p>
+     *
+     * @param peer         直连对端地址，一般取自 {@code request.getRemoteAddr()}
+     * @param forwardedFor {@code X-Forwarded-For} 头的原始值，可为 {@code null}
+     * @return 真实客户端 IP；对端不可信或无法判定时返回对端地址
+     */
+    public static String resolveClientIp(String peer, String forwardedFor) {
+        return resolveClientIp(peer, forwardedFor == null ? List.of() : List.of(forwardedFor),
+                DEFAULT_TRUSTED_PROXIES);
+    }
+
+    /**
+     * <p>按默认可信代理网段解析客户端真实 IP，支持同名头出现多次的多值场景。</p>
+     *
+     * @param peer               直连对端地址
+     * @param forwardedForValues {@code X-Forwarded-For} 头的所有原始值，可为 {@code null}
+     * @return 真实客户端 IP；对端不可信或无法判定时返回对端地址
+     */
+    public static String resolveClientIp(String peer, List<String> forwardedForValues) {
+        return resolveClientIp(peer, forwardedForValues, DEFAULT_TRUSTED_PROXIES);
+    }
+
+    /**
+     * <p>按指定的可信代理网段解析客户端真实 IP。</p>
+     * <p>该重载对 {@code trustedProxies} 按字面值处理：为空表示“前面没有可信代理”，
+     * 此时所有转发头一律忽略，返回值恒等于对端地址（最安全的默认值）。
+     * 如果需要通用的私网假设，请显式传入 {@link #DEFAULT_TRUSTED_PROXIES} 或使用两参数重载。</p>
+     * <p>可信代理网段支持 CIDR、单个 IP，复用 {@link #isIpInRanges(String, List)} 的匹配规则。</p>
+     *
+     * @param peer               直连对端地址
+     * @param forwardedForValues {@code X-Forwarded-For} 头的所有原始值，可为 {@code null}
+     * @param trustedProxies     可信代理网段列表，为空表示不信任任何转发头
+     * @return 真实客户端 IP；对端不可信或无法判定时返回对端地址
+     */
+    public static String resolveClientIp(String peer, List<String> forwardedForValues, List<String> trustedProxies) {
+        String peerIp = normalizeAddress(peer);
+        if (peerIp == null) {
+            return peer == null ? "" : peer.trim();
+        }
+        if (!isTrustedProxy(peerIp, trustedProxies)) {
+            // 对端不是可信代理：转发头全部视为客户端伪造
+            return peerIp;
+        }
+        List<String> chain = splitForwardedFor(forwardedForValues);
+        for (int i = chain.size() - 1; i >= 0; i--) {
+            String ip = normalizeAddress(chain.get(i));
+            if (ip == null) {
+                // 右侧出现无法解析的值：放弃解析，回退为对端地址（fail-closed）
+                return peerIp;
+            }
+            if (!isTrustedProxy(ip, trustedProxies)) {
+                return ip;
+            }
+        }
+        return peerIp;
+    }
+
+    /**
+     * <p>判断给定地址是否命中可信代理网段。</p>
+     *
+     * @param ip             待判断的地址
+     * @param trustedProxies 可信代理网段列表（CIDR、单个 IP、范围、通配符均可）；为空表示不信任任何地址
+     * @return 命中返回 {@code true}；地址非法或不命中返回 {@code false}
+     */
+    public static boolean isTrustedProxy(String ip, List<String> trustedProxies) {
+        String normalized = normalizeAddress(ip);
+        if (normalized == null) {
+            return false;
+        }
+        return isIpInRanges(normalized, trustedProxies);
+    }
+
+    /**
+     * 展开 {@code X-Forwarded-For} 的所有头值为单条链，保持原有顺序。
+     *
+     * @param forwardedForValues 头的原始值列表
+     * @return 按出现顺序拆分的地址链，不含空白项
+     */
+    private static List<String> splitForwardedFor(List<String> forwardedForValues) {
+        if (forwardedForValues == null || forwardedForValues.isEmpty()) {
+            return List.of();
+        }
+        List<String> chain = new ArrayList<>(forwardedForValues.size());
+        for (String value : forwardedForValues) {
+            if (value == null) {
+                continue;
+            }
+            for (String token : value.split(",")) {
+                String trimmed = token.trim();
+                if (!trimmed.isEmpty()) {
+                    chain.add(trimmed);
+                }
+            }
+        }
+        return chain;
+    }
+
+    /**
+     * 归一化地址：去掉引号、端口、方括号与 IPv6 区域标识，并校验为 IP 字面量。
+     *
+     * @param raw 原始地址
+     * @return 归一化后的地址，无法识别时返回 {@code null}
+     */
+    private static String normalizeAddress(String raw) {
+        if (raw == null) {
+            return null;
+        }
+        String value = raw.trim();
+        if (value.isEmpty()) {
+            return null;
+        }
+        while (value.length() > 1 && value.startsWith("\"") && value.endsWith("\"")) {
+            value = value.substring(1, value.length() - 1).trim();
+        }
+        if (value.startsWith("[")) {
+            int end = value.indexOf(']');
+            if (end < 0) {
+                return null;
+            }
+            value = value.substring(1, end);
+        } else if (isIpv4WithPort(value)) {
+            value = value.substring(0, value.indexOf(':'));
+        }
+        int zone = value.indexOf('%');
+        if (zone >= 0) {
+            value = value.substring(0, zone);
+        }
+        if (!isIpLiteral(value)) {
+            return null;
+        }
+        try {
+            return InetAddress.getByName(value).getHostAddress();
+        } catch (UnknownHostException e) {
+            log.error("IP 解析失败, ip={}", value, e);
+            return null;
+        }
+    }
+
+    /**
+     * 判断是否为 {@code 1.2.3.4:5678} 形式的 IPv4+端口。
+     *
+     * @param value 原始地址
+     * @return 匹配返回 {@code true}
+     */
+    private static boolean isIpv4WithPort(String value) {
+        int colon = value.indexOf(':');
+        if (colon <= 0 || colon != value.lastIndexOf(':')) {
+            return false;
+        }
+        String host = value.substring(0, colon);
+        String port = value.substring(colon + 1);
+        if (port.isEmpty() || !isIPv4Literal(host)) {
+            return false;
+        }
+        for (int i = 0; i < port.length(); i++) {
+            if (!Character.isDigit(port.charAt(i))) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**

@@ -1,6 +1,6 @@
-package cn.net.pap.common.datastructure.ip;
+package cn.net.pap.common.core.util;
 
-import cn.net.pap.common.core.util.TestResourceUtil;
+import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -18,13 +18,14 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-public class IPTest {
+public class IpUtilTest {
 
-    private static final Logger log = LoggerFactory.getLogger(IPTest.class);
+    private static final Logger log = LoggerFactory.getLogger(IpUtilTest.class);
 
     @Test
     public void ipUtilTest() throws UnknownHostException {
@@ -232,6 +233,119 @@ public class IPTest {
 
         // ==================== 测试 isInternalIPv4 中 bytes 为 null 或长度不对 ====================
 
+    }
+
+    // ==================== 客户端真实 IP 解析 resolveClientIp ====================
+
+    @Test
+    @DisplayName("直连（对端不可信）时忽略伪造的转发头")
+    void ignoresForwardedForOnDirectConnection() {
+        assertEquals("203.0.113.7", IpUtil.resolveClientIp("203.0.113.7", "1.2.3.4"));
+        assertEquals("203.0.113.7", IpUtil.resolveClientIp("203.0.113.7", "1.2.3.4, 5.6.7.8"));
+    }
+
+    @Test
+    @DisplayName("可信代理 + 单值链：取该值")
+    void resolvesSingleValueBehindTrustedProxy() {
+        assertEquals("203.0.113.9", IpUtil.resolveClientIp("10.0.0.5", "203.0.113.9"));
+    }
+
+    @Test
+    @DisplayName("可信代理 + 伪造左值：从右往左跳过伪造值")
+    void skipsSpoofedLeftmostValue() {
+        assertEquals("203.0.113.9", IpUtil.resolveClientIp("10.0.0.5", "1.2.3.4, 203.0.113.9"));
+    }
+
+    @Test
+    @DisplayName("多级代理：跳过所有可信代理地址")
+    void walksRightToLeftSkippingTrustedProxies() {
+        assertEquals("203.0.113.9",
+                IpUtil.resolveClientIp("10.0.0.5", "203.0.113.9, 10.0.0.7, 10.0.0.6"));
+        assertEquals("203.0.113.9",
+                IpUtil.resolveClientIp("10.0.0.5", "1.2.3.4, 203.0.113.9, 172.16.0.8"));
+    }
+
+    @Test
+    @DisplayName("无转发头：返回对端地址")
+    void returnsPeerWhenHeaderAbsent() {
+        assertEquals("10.0.0.5", IpUtil.resolveClientIp("10.0.0.5", (String) null));
+        assertEquals("10.0.0.5", IpUtil.resolveClientIp("10.0.0.5", List.of()));
+        assertEquals("10.0.0.5", IpUtil.resolveClientIp("10.0.0.5", "  ,  "));
+    }
+
+    @Test
+    @DisplayName("同名头出现多次：按出现顺序拼成一条链")
+    void mergesMultipleHeaderLines() {
+        assertEquals("203.0.113.9",
+                IpUtil.resolveClientIp("10.0.0.5", List.of("1.2.3.4", "203.0.113.9")));
+    }
+
+    @Test
+    @DisplayName("IPv6：去掉方括号与端口")
+    void normalizesIpv6WithBracketsAndPort() throws UnknownHostException {
+        String expected = InetAddress.getByName("2001:db8::1").getHostAddress();
+        assertEquals(expected, IpUtil.resolveClientIp("::1", "[2001:db8::1]:443"));
+    }
+
+    @Test
+    @DisplayName("IPv4-mapped IPv6 对端视为可信回环地址")
+    void treatsIpv4MappedLoopbackAsTrusted() {
+        assertEquals("203.0.113.9", IpUtil.resolveClientIp("::ffff:127.0.0.1", "203.0.113.9"));
+    }
+
+    @Test
+    @DisplayName("IPv6 区域标识可识别")
+    void handlesIpv6ZoneId() throws UnknownHostException {
+        String expected = InetAddress.getByName("2001:db8::9").getHostAddress();
+        assertEquals(expected, IpUtil.resolveClientIp("fe80::1%eth0", "2001:db8::9"));
+    }
+
+    @Test
+    @DisplayName("链中出现不可解析值时回退为对端地址（fail-closed）")
+    void failsClosedOnUnparsableValue() {
+        assertEquals("10.0.0.5", IpUtil.resolveClientIp("10.0.0.5", "unknown"));
+        assertEquals("10.0.0.5", IpUtil.resolveClientIp("10.0.0.5", "203.0.113.9, unknown"));
+        assertEquals("10.0.0.5", IpUtil.resolveClientIp("10.0.0.5", "203.0.113.9, evil.example.com"));
+    }
+
+    @Test
+    @DisplayName("自定义可信网段生效")
+    void honorsCustomTrustedProxies() {
+        List<String> trusted = List.of("203.0.113.0/24");
+        assertEquals("198.51.100.7", IpUtil.resolveClientIp("203.0.113.1", List.of("198.51.100.7"), trusted));
+        // 默认网段下 203.0.113.1 不可信，头被忽略
+        assertEquals("203.0.113.1", IpUtil.resolveClientIp("203.0.113.1", "198.51.100.7"));
+    }
+
+    @Test
+    @DisplayName("可信网段判定：CIDR 边界正确")
+    void matchesCidrBoundaries() {
+        List<String> trusted = IpUtil.DEFAULT_TRUSTED_PROXIES;
+        assertTrue(IpUtil.isTrustedProxy("10.255.255.255", trusted));
+        assertFalse(IpUtil.isTrustedProxy("11.0.0.1", trusted));
+        assertTrue(IpUtil.isTrustedProxy("172.16.0.1", trusted));
+        assertTrue(IpUtil.isTrustedProxy("172.31.255.254", trusted));
+        assertFalse(IpUtil.isTrustedProxy("172.32.0.1", trusted));
+        assertFalse(IpUtil.isTrustedProxy("10.0.0.10", List.of("10.0.0.0/30")));
+        assertTrue(IpUtil.isTrustedProxy("10.0.0.2", List.of("10.0.0.0/30")));
+        assertTrue(IpUtil.isTrustedProxy("::1", trusted));
+        assertTrue(IpUtil.isTrustedProxy("fd00::1", trusted));
+        assertFalse(IpUtil.isTrustedProxy("2001:db8::1", trusted));
+        assertFalse(IpUtil.isTrustedProxy("not-an-ip", trusted));
+    }
+
+    @Test
+    @DisplayName("显式传入空的可信列表：不信任任何转发头")
+    void emptyTrustedListTrustsNothing() {
+        assertEquals("10.0.0.5", IpUtil.resolveClientIp("10.0.0.5", List.of("203.0.113.9"), List.of()));
+        assertFalse(IpUtil.isTrustedProxy("10.0.0.5", List.of()));
+    }
+
+    @Test
+    @DisplayName("对端地址为空时返回空串而不抛异常")
+    void toleratesNullPeer() {
+        assertEquals("", IpUtil.resolveClientIp(null, "1.2.3.4"));
+        assertEquals("", IpUtil.resolveClientIp("  ", "1.2.3.4"));
     }
 
     // @Test
