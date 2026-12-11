@@ -1,5 +1,10 @@
 server:
   port: 39001
+  # 是否信任客户端传来的 X-Forwarded-* 头。本模块是所有请求的入口，必须为 none（不信任）。
+  # 漏写这一行的后果：部署到 K8s 等云平台时，Boot 会自动改成“信任转发头”， 客户端自己伪造的 X-Forwarded-For 就会被当成真实 IP，继续传给下游服务。
+  # 举例：客户端真实 IP 是 203.0.113.9，但它在请求头里写了 X-Forwarded-For: 1.2.3.4 漏写 → 下游收到 1.2.3.4（伪造值） 写上 → 下游收到 203.0.113.9（真实值）
+  # 在本机/物理机上运行时这一行不起作用，写上只是为了各环境行为一致。
+  forward-headers-strategy: none
   compression:
     enabled: true
     mime-types: text/html,text/xml,text/plain,text/css,text/javascript,application/javascript,application/json,application/xml,image/svg+xml
