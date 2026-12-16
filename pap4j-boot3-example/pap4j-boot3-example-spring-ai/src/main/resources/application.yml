@@ -20,6 +20,8 @@ ai:
     docs-location: classpath:/knowledge/docs/
     vector-store-path: ${java.io.tmpdir}/pap4j-boot3-example-spring-ai/vector
     store-type: simple # simple | elasticsearch
+  search:
+    sandbox-root: ""
   elasticsearch:
     uris: http://192.168.1.115:9200
     username: "elastic"

@@ -821,21 +821,28 @@ public class FileSearchTool implements AgentTool {
 
     private static Path resolveSandboxRoot(String configuredRoot) {
         if (configuredRoot != null && !configuredRoot.isBlank()) {
-            return Paths.get(configuredRoot).toAbsolutePath().normalize();
+            return requireDirectory(Paths.get(configuredRoot).toAbsolutePath().normalize());
         }
 
         // 自适应探测：多模块根目录模式或子模块目录模式
         Path p1 = Paths.get("pap4j-boot3-example/pap4j-boot3-example-spring-ai/src/main/resources/knowledge/docs");
-        if (Files.exists(p1)) {
-            return p1.toAbsolutePath().normalize();
+        if (Files.isDirectory(p1)) {
+            return requireDirectory(p1.toAbsolutePath().normalize());
         }
 
         Path p2 = Paths.get("src/main/resources/knowledge/docs");
-        if (Files.exists(p2)) {
-            return p2.toAbsolutePath().normalize();
+        if (Files.isDirectory(p2)) {
+            return requireDirectory(p2.toAbsolutePath().normalize());
         }
 
-        // 默认保底当前目录
-        return Paths.get(".").toAbsolutePath().normalize();
+        // 禁止回退到当前工作目录，避免打包后把整个工作目录暴露为知识库沙箱
+        throw new IllegalStateException("知识库检索沙箱目录不存在，请配置 ai.search.sandbox-root");
+    }
+
+    private static Path requireDirectory(Path path) {
+        if (!Files.isDirectory(path)) {
+            throw new IllegalStateException("知识库检索沙箱目录无效: " + path);
+        }
+        return path;
     }
 }
