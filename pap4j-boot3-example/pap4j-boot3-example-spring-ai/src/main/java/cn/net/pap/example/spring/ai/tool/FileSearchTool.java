@@ -364,9 +364,9 @@ public class FileSearchTool implements AgentTool {
      * @return 读取结果；失败时 {@code error} 为面向模型的提示文本
      */
     private DocRead loadDoc(String path, Integer startLine, Integer endLine, boolean sliced, int charBudget) {
-        Path target = sandboxRoot.resolve(path).normalize();
+        Path target = resolveInSandbox(path);
         // 防止 ../../ 目录穿越读取沙箱外的文件
-        if (!target.startsWith(sandboxRoot)) {
+        if (target == null) {
             emitActivity("> ❌ **[安全拦截]** 路径越界沙箱\n\n");
             return DocRead.error("错误：路径越界，仅允许访问知识库目录内的文档");
         }
@@ -473,8 +473,8 @@ public class FileSearchTool implements AgentTool {
             return "错误：文档路径不能为空";
         }
         try {
-            Path target = sandboxRoot.resolve(path).normalize();
-            if (!target.startsWith(sandboxRoot)) {
+            Path target = resolveInSandbox(path);
+            if (target == null) {
                 emitActivity("> ❌ **[安全拦截]** 路径越界沙箱\n\n");
                 return "错误：路径越界，仅允许访问知识库沙箱目录内的文档";
             }
@@ -578,8 +578,8 @@ public class FileSearchTool implements AgentTool {
             return new VerifyOutcome(false, "第 " + index + " 条：path 与 quote 均不能为空。");
         }
 
-        Path target = sandboxRoot.resolve(item.path().trim()).normalize();
-        if (!target.startsWith(sandboxRoot)) {
+        Path target = resolveInSandbox(item.path().trim());
+        if (target == null) {
             emitActivity("> ❌ **[安全拦截]** 第 " + index + " 条引用路径越界沙箱\n\n");
             return new VerifyOutcome(false, "第 " + index + " 条：路径越界，仅允许引用知识库目录内的文档。");
         }
@@ -817,6 +817,18 @@ public class FileSearchTool implements AgentTool {
             }
             return sb.toString();
         }
+    }
+
+    /**
+     * 将文档相对路径解析到沙箱根目录下并做越界校验。
+     * <p>仅做词法层面的越界判断（{@code normalize + startsWith}），符号链接/junction 场景暂不考虑。</p>
+     *
+     * @param path 相对知识库根目录的文档路径
+     * @return 归一化后的路径；越界时返回 {@code null}
+     */
+    private Path resolveInSandbox(String path) {
+        Path target = sandboxRoot.resolve(path).normalize();
+        return target.startsWith(sandboxRoot) ? target : null;
     }
 
     private static Path resolveSandboxRoot(String configuredRoot) {
