@@ -1355,7 +1355,7 @@ public class EsSearchServiceTest {
         }
 
         ElasticsearchProperties withUserInfo = new ElasticsearchProperties();
-        withUserInfo.setUris(List.of("http://elastic:secret@123.161.179.32:51080"));
+        withUserInfo.setUris(List.of("http://user:pass@localhost:9200"));
         try (RestClient client = autoConfiguration.restClient(withUserInfo)) {
             assertThat(client.getNodes()).hasSize(1);
         }
