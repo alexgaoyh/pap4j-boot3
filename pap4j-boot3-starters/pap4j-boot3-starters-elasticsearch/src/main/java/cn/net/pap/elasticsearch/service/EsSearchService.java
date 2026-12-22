@@ -25,6 +25,7 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
 
 /**
  * 通用 Elasticsearch 检索服务
@@ -188,6 +189,10 @@ public class EsSearchService {
      * <p>
      * 对外契约与普通检索保持一致：total / pageNum / pageSize / pages / rows / hitRows / aggregations / rawResponse
      * 均与同一请求用 from(size) 取数时的结构相同，仅内部请求方式发生变化。
+     * <p>
+     * 策略：先以一次 size=0 试探仅取得 total，再比较目标页离头部/尾部的距离，双向选择更近的一端推进：
+     * 离尾更近时翻转全部排序方向从尾部反向取数，结果再倒序还原；否则按原排序正向推进。
+     * 中间批只推进游标（不带 _source / 高亮 / 聚合 / total 统计，保留 post_filter），仅目标页使用完整检索请求。
      *
      * @param request         检索入参
      * @param from            目标页起始偏移
@@ -198,46 +203,106 @@ public class EsSearchService {
     private EsSearchResult deepSearch(EsSearchRequest request, long from, int pageSize, long maxResultWindow) {
         String targetIndex = resolveIndexName(request.getIndexName());
         int batchSize = resolveDeepBatchSize(pageSize, maxResultWindow);
-        long targetEnd = from + pageSize;
 
-        List<Map<String, Object>> pageHits = new ArrayList<>(pageSize);
-        List<Object> searchAfter = null;
-        Map<String, Object> firstRespMap = null;
-        Map<String, Object> lastRespMap = null;
-        long offset = 0L;
+        // 1. 试探：只取总数（不带聚合/排序/高亮），用于方向判断与越界短路
+        Map<String, Object> probeDsl = EsQueryBuilder.buildSearchDsl(request);
+        probeDsl.put("size", 0);
+        probeDsl.remove("from");
+        probeDsl.remove("sort");
+        probeDsl.remove("highlight");
+        probeDsl.remove("aggs");
+        probeDsl.put("_source", Boolean.FALSE);
+        Map<String, Object> probeRespMap = executeSearchRequest(targetIndex, probeDsl);
+        long total = extractTotalHits(probeRespMap);
 
-        while (offset < targetEnd) {
-            Map<String, Object> dsl = EsQueryBuilder.buildSearchAfterDsl(request, batchSize, searchAfter);
-            Map<String, Object> respMap = executeSearchRequest(targetIndex, dsl);
-            if (firstRespMap == null) {
-                firstRespMap = respMap;
+        // 2. 越界页直接返回空命中
+        if (total >= 0L && from >= total) {
+            return parseSearchResponse(request, probeRespMap);
+        }
+
+        // 3. 选择方向：离头部近走正向；离尾部近走反向（翻转 sort，取到页后倒序还原）
+        long hitsOnPage = total >= 0L ? Math.min(pageSize, total - from) : pageSize;
+        long tailOffset = total >= 0L ? total - from - hitsOnPage : -1L;
+        boolean reverse = tailOffset >= 0L && tailOffset < from;
+        long targetOffset = reverse ? tailOffset : from;
+
+        // 翻转 DSL 中的所有排序方向（字段排序 / _script / _score / _seq_no 兜底）
+        Consumer<Map<String, Object>> flipSort = dsl -> {
+            Object rawSort = dsl.get("sort");
+            if (!(rawSort instanceof List)) {
+                return;
             }
-            lastRespMap = respMap;
-
-            List<Map<String, Object>> batchHits = extractHits(respMap);
-            if (batchHits.isEmpty()) {
-                break;
-            }
-
-            for (Map<String, Object> hit : batchHits) {
-                if (offset >= from && pageHits.size() < pageSize) {
-                    pageHits.add(hit);
+            List<Object> reversedSort = new ArrayList<>();
+            for (Object item : (List<?>) rawSort) {
+                if (!(item instanceof Map)) {
+                    reversedSort.add(item);
+                    continue;
                 }
-                offset++;
+                Map<String, Object> newItem = new LinkedHashMap<>();
+                for (Map.Entry<?, ?> entry : ((Map<?, ?>) item).entrySet()) {
+                    Object conf = entry.getValue();
+                    if (conf instanceof Map) {
+                        Map<String, Object> newConf = new LinkedHashMap<>();
+                        for (Map.Entry<?, ?> option : ((Map<?, ?>) conf).entrySet()) {
+                            Object value = option.getValue();
+                            if ("order".equals(option.getKey()) && value instanceof String) {
+                                value = "asc".equalsIgnoreCase((String) value) ? "desc" : "asc";
+                            }
+                            newConf.put((String) option.getKey(), value);
+                        }
+                        conf = newConf;
+                    }
+                    newItem.put((String) entry.getKey(), conf);
+                }
+                reversedSort.add(newItem);
             }
+            dsl.put("sort", reversedSort);
+        };
 
-            List<Object> cursor = extractSortValues(batchHits.get(batchHits.size() - 1));
-            if (cursor == null || cursor.isEmpty()) {
+        // 4. 轻量批推进游标到目标页起点：不带 _source / 高亮 / 聚合 / total，保留 post_filter
+        List<Object> searchAfter = null;
+        long offset = 0L;
+        while (offset < targetOffset) {
+            int size = (int) Math.min(batchSize, targetOffset - offset);
+            Map<String, Object> skipDsl = EsQueryBuilder.buildSearchAfterDsl(request, size, searchAfter);
+            skipDsl.remove("aggs");
+            skipDsl.put("_source", Boolean.FALSE);
+            skipDsl.remove("highlight");
+            skipDsl.put("track_total_hits", Boolean.FALSE);
+            if (reverse) {
+                flipSort.accept(skipDsl);
+            }
+            List<Map<String, Object>> skipHits = extractHits(executeSearchRequest(targetIndex, skipDsl));
+            if (skipHits.isEmpty()) {
                 break;
             }
-            searchAfter = cursor;
-
-            if (batchHits.size() < batchSize) {
+            offset += skipHits.size();
+            searchAfter = extractSortValues(skipHits.get(skipHits.size() - 1));
+            if (searchAfter == null || searchAfter.isEmpty() || skipHits.size() < size) {
                 break;
             }
         }
+        if (offset < targetOffset) {
+            return parseSearchResponse(request, probeRespMap);
+        }
 
-        return parseSearchResponse(request, assemblePagedResponse(firstRespMap, lastRespMap, pageHits));
+        // 5. 目标页：与普通检索一致的完整请求，只多一个游标与 size=hitsOnPage
+        Map<String, Object> targetDsl = EsQueryBuilder.buildSearchAfterDsl(request, (int) hitsOnPage, searchAfter);
+        if (reverse) {
+            flipSort.accept(targetDsl);
+        }
+        Map<String, Object> pageRespMap = executeSearchRequest(targetIndex, targetDsl);
+        List<Map<String, Object>> pageHits = new ArrayList<>((int) hitsOnPage);
+        for (Map<String, Object> hit : extractHits(pageRespMap)) {
+            if (pageHits.size() >= hitsOnPage) {
+                break;
+            }
+            pageHits.add(hit);
+        }
+        if (reverse) {
+            Collections.reverse(pageHits);
+        }
+        return parseSearchResponse(request, assemblePagedResponse(pageRespMap, pageRespMap, pageHits));
     }
 
     /**
