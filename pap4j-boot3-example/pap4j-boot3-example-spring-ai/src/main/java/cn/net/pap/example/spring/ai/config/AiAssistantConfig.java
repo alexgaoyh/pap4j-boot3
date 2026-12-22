@@ -100,7 +100,9 @@ public class AiAssistantConfig {
     private VectorStore createElasticsearchStore(EmbeddingModel embeddingModel, String storeKey) {
         log.info("【VectorStore】初始化 Elasticsearch {} 存储...", storeKey);
         
-        String indexName = "spring-ai-" + storeKey + "-index";
+        // 索引名带时间戳：每次启动都是一个新索引，等价于 SimpleVectorStore 每次启动全量重建；
+        // 配合 checkAndInitElasticsearch 原有的「未检测到有效索引 → 重建导入」分支完成全量导入（旧索引不自动删除）
+        String indexName = "spring-ai-" + storeKey + "-" + System.currentTimeMillis() + "-index";
 
         org.springframework.ai.vectorstore.elasticsearch.ElasticsearchVectorStoreOptions options = 
                 new org.springframework.ai.vectorstore.elasticsearch.ElasticsearchVectorStoreOptions();
