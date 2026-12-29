@@ -58,6 +58,7 @@
         <module>pap4j-boot3-starters-quartz</module>
         <module>pap4j-boot3-starters-cache</module>
         <module>pap4j-boot3-starters-elasticsearch</module>
+        <module>pap4j-boot3-starters-knowledge-memory</module>
     </modules>
 
     <properties>
