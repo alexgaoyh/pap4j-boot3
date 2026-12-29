@@ -34,10 +34,3 @@ mvn -pl pap4j-boot3-starters/pap4j-boot3-starters-knowledge-memory \
   -Dgit-commit-id-maven-plugin.skip=true test checkstyle:check
 ```
 
-示例真实语料验证（默认关闭）：
-
-```bash
-mvn -pl pap4j-boot3-example/pap4j-boot3-example-spring-ai \
-  -Dgit-commit-id-maven-plugin.skip=true -Dknowledge.memory.validation=true \
-  -Dtest=KnowledgeMemoryValidationTest,KnowledgeMemoryChineseValidationTest test
-```
