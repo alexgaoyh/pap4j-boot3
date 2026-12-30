@@ -61,12 +61,14 @@ final class SchemaManager {
                 + "authority REAL NOT NULL DEFAULT 1.0, "
                 + "confidence REAL NOT NULL DEFAULT 1.0, "
                 + "last_verified_at INTEGER, "
+                + "decayed_at INTEGER, "
                 + "valid_to INTEGER, "
                 + "created_at INTEGER NOT NULL)");
         ensureColumn("doc", "scope", "TEXT NOT NULL DEFAULT 'default'");
         ensureColumn("chunk", "scope", "TEXT NOT NULL DEFAULT 'default'");
         ensureColumn("chunk", "confidence", "REAL NOT NULL DEFAULT 1.0");
         ensureColumn("chunk", "last_verified_at", "INTEGER");
+        ensureColumn("chunk", "decayed_at", "INTEGER");
         jdbcTemplate.update("UPDATE doc SET scope = 'default' WHERE scope IS NULL OR trim(scope) = ''");
         jdbcTemplate.update("UPDATE chunk SET scope = 'default' WHERE scope IS NULL OR trim(scope) = ''");
 

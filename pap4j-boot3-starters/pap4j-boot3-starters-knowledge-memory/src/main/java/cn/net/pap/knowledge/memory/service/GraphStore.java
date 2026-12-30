@@ -219,6 +219,9 @@ final class GraphStore {
 
     /**
      * 基于种子块关联实体做一跳图谱扩展，返回活跃知识点候选主键列表。
+     * 候选顺序：**先一跳关联实体的知识点**（真正的图谱扩展，按文档时间新的优先），
+     * 再种子实体自身的兄弟知识点（按关联实体数降序、文档时间降序）补足；
+     * 只按主键排序会让名额被最早入库的块占满，而只取种子实体自身的块则会把关联实体永远挤在名额之外。
      *
      * @param scope        作用域，可为 null（跨全部作用域）
      * @param seedChunkIds 种子知识点主键列表
@@ -237,40 +240,65 @@ final class GraphStore {
             scopeCondition = " AND e.scope = ?";
             seedArgs.add(scope);
         }
-        List<Long> entityIds = jdbcTemplate.queryForList(
+        List<Long> seedEntityIds = jdbcTemplate.queryForList(
                 "SELECT DISTINCT ce.entity_id FROM chunk_entity ce JOIN entity e ON e.id = ce.entity_id "
                         + "WHERE ce.chunk_id IN (" + seedIn + ")" + scopeCondition,
                 Long.class, seedArgs.toArray());
-        if (entityIds.isEmpty()) {
+        if (seedEntityIds.isEmpty()) {
             return List.of();
         }
-        Set<Long> entitySet = new LinkedHashSet<>(entityIds);
-        String entityIn = placeholders(entityIds.size());
-        List<Object> relationArgs = new ArrayList<>(entityIds);
-        relationArgs.addAll(entityIds);
+        String entityIn = placeholders(seedEntityIds.size());
+        List<Object> relationArgs = new ArrayList<>(seedEntityIds);
+        relationArgs.addAll(seedEntityIds);
         List<Long> relatedEntityIds = jdbcTemplate.queryForList(
-                "SELECT to_entity_id FROM entity_relation WHERE from_entity_id IN (" + entityIn + ") "
-                        + "UNION SELECT from_entity_id FROM entity_relation WHERE to_entity_id IN (" + entityIn + ")",
+                "SELECT DISTINCT to_entity_id FROM entity_relation WHERE from_entity_id IN (" + entityIn + ") "
+                        + "UNION SELECT DISTINCT from_entity_id FROM entity_relation WHERE to_entity_id IN ("
+                        + entityIn + ")",
                 Long.class, relationArgs.toArray());
-        entitySet.addAll(relatedEntityIds);
-        List<Long> entityIdList = new ArrayList<>(entitySet);
-        String allEntityIn = placeholders(entityIdList.size());
-        List<Object> chunkArgs = new ArrayList<>(entityIdList);
-        chunkArgs.add(now);
-        chunkArgs.add(now);
+        Set<Long> seedEntitySet = new LinkedHashSet<>(seedEntityIds);
+        List<Long> relatedOnly = relatedEntityIds.stream().filter(id -> !seedEntitySet.contains(id)).toList();
+
+        Set<Long> result = new LinkedHashSet<>();
+        if (!relatedOnly.isEmpty()) {
+            result.addAll(chunksByEntities(scope, relatedOnly, limit, now, false));
+        }
+        if (result.size() < limit) {
+            result.addAll(chunksByEntities(scope, seedEntityIds, limit, now, true));
+        }
+        return result.stream().limit(limit).toList();
+    }
+
+    /**
+     * 按实体主键集合查询活跃知识点主键。
+     *
+     * @param scope      作用域，可为 null
+     * @param entityIds  实体主键集合，不能为空
+     * @param limit      条数上限
+     * @param now        当前时间
+     * @param byDensity  true 按「关联实体数降序」优先，false 按「文档时间降序」优先
+     * @return 活跃知识点主键列表
+     */
+    private List<Long> chunksByEntities(String scope, List<Long> entityIds, int limit, long now, boolean byDensity) {
+        String entityIn = placeholders(entityIds.size());
+        List<Object> args = new ArrayList<>(entityIds);
+        args.add(now);
+        args.add(now);
         String chunkScopeCondition = "";
         if (scope != null) {
             chunkScopeCondition = " AND c.scope = ?";
-            chunkArgs.add(scope);
+            args.add(scope);
         }
-        chunkArgs.add(limit);
+        args.add(limit);
+        String orderBy = byDensity
+                ? " ORDER BY count(DISTINCT ce.entity_id) DESC, d.doc_time DESC, ce.chunk_id ASC"
+                : " ORDER BY d.doc_time DESC, count(DISTINCT ce.entity_id) DESC, ce.chunk_id ASC";
         return jdbcTemplate.queryForList(
-                "SELECT DISTINCT ce.chunk_id FROM chunk_entity ce JOIN chunk c ON c.id = ce.chunk_id "
-                        + "JOIN doc d ON d.id = c.doc_id WHERE ce.entity_id IN (" + allEntityIn + ") "
+                "SELECT ce.chunk_id FROM chunk_entity ce JOIN chunk c ON c.id = ce.chunk_id "
+                        + "JOIN doc d ON d.id = c.doc_id WHERE ce.entity_id IN (" + entityIn + ") "
                         + "AND c.status = 'active' AND (c.valid_to IS NULL OR c.valid_to > ?) "
                         + "AND d.status = 'active' AND (d.valid_to IS NULL OR d.valid_to > ?)"
-                        + chunkScopeCondition + " ORDER BY ce.chunk_id LIMIT ?",
-                Long.class, chunkArgs.toArray());
+                        + chunkScopeCondition + " GROUP BY ce.chunk_id" + orderBy + " LIMIT ?",
+                Long.class, args.toArray());
     }
 
     private long ensureEntityByName(String scope, String name) {

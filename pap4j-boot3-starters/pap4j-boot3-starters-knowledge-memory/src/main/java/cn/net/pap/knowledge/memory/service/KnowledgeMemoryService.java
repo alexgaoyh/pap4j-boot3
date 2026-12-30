@@ -113,6 +113,11 @@ public class KnowledgeMemoryService implements AutoCloseable {
     private static final String ACTION_CHUNK_ARCHIVED = "chunk.archived";
     private static final String ACTION_DOC_COMPACTED = "doc.compacted";
     private static final double CONFIDENCE_STEP = 0.05d;
+    private static final double MIN_CONFIDENCE = 0.05d;
+    private static final double GRAPH_EXPANSION_DECAY = 0.5d;
+    private static final int GRAPH_SEED_LIMIT = 8;
+    private static final double GRAPH_RANK_DECAY = 0.98d;
+    private static final String ACTION_CONFIDENCE_DECAYED = "chunk.confidence_decayed";
     private static final String STATUS_SUPERSEDED = "superseded";
     private static final String STATUS_EXPIRED = "expired";
     private static final String STATUS_ARCHIVED = "archived";
@@ -150,6 +155,9 @@ public class KnowledgeMemoryService implements AutoCloseable {
     private final Map<String, Integer> ttlBySource;
     private final double matchHighThreshold;
     private final double matchLowThreshold;
+    private final double defaultConfidence;
+    private final Map<String, Double> confidenceBySource;
+    private final int confidenceHalfLifeDays;
     private final boolean vec0;
 
     /**
@@ -168,6 +176,10 @@ public class KnowledgeMemoryService implements AutoCloseable {
                 ? Map.of() : new LinkedHashMap<>(properties.getTtlBySource());
         this.matchHighThreshold = properties.getMatchHighThreshold();
         this.matchLowThreshold = properties.getMatchLowThreshold();
+        this.defaultConfidence = requireProbability(properties.getDefaultConfidence(), "knowledge-memory.default-confidence");
+        this.confidenceBySource = properties.getConfidenceBySource() == null
+                ? Map.of() : new LinkedHashMap<>(properties.getConfidenceBySource());
+        this.confidenceHalfLifeDays = properties.getConfidenceHalfLifeDays();
         if (this.dim <= 0) {
             throw new IllegalArgumentException("knowledge-memory.dim 必须大于 0");
         }
@@ -305,9 +317,15 @@ public class KnowledgeMemoryService implements AutoCloseable {
             accumulateRrf(scores, searchHistoryIds(scope, query, limit));
         }
         if (options.expandGraph()) {
-            List<Long> graphIds = graphStore.expandGraphCandidateIds(scope, new ArrayList<>(scores.keySet()), limit, now);
+            // 种子只取「真正的头部命中」：若把整个候选池当种子，种子实体几乎覆盖整个知识库，扩展必然零增量
+            List<Long> graphSeeds = scores.entrySet().stream()
+                    .sorted(Map.Entry.<Long, Double>comparingByValue().reversed())
+                    .limit(GRAPH_SEED_LIMIT)
+                    .map(Map.Entry::getKey)
+                    .toList();
+            List<Long> graphIds = graphStore.expandGraphCandidateIds(scope, graphSeeds, limit, now);
             List<Long> extraIds = graphIds.stream().filter(id -> !scores.containsKey(id)).toList();
-            accumulateRrf(scores, extraIds);
+            accumulateGraphScores(scores, extraIds, limit);
         }
 
         List<RankedRow> ranked = new ArrayList<>();
@@ -427,7 +445,8 @@ public class KnowledgeMemoryService implements AutoCloseable {
     }
 
     /**
-     * 续期与恢复：重设文档及 active/expired 知识点的有效期；ttlDays&lt;=0 清除有效期（永不过期）；
+     * 续期与恢复：重设文档及 active/expired 知识点的有效期（实际天数按文档当前平均置信度缩放，
+     * 置信度 1.0 时与原语义一致）；ttlDays&lt;=0 清除有效期（永不过期）；
      * 已过期（expired）的文档与知识点恢复为 active 并重建向量/全文索引。
      *
      * @param scope   作用域
@@ -448,7 +467,8 @@ public class KnowledgeMemoryService implements AutoCloseable {
             }
             long docId = docs.get(0).id();
             long now = System.currentTimeMillis();
-            Long validTo = ttlDays > 0 ? now + ttlDays * MILLIS_PER_DAY : null;
+            Long validTo = ttlDays > 0
+                    ? now + effectiveTtlDays(ttlDays, documentConfidence(docId)) * MILLIS_PER_DAY : null;
             if (validTo == null) {
                 jdbcTemplate.update("UPDATE doc SET status = 'active', valid_to = NULL WHERE id = ?", docId);
             } else {
@@ -482,6 +502,70 @@ public class KnowledgeMemoryService implements AutoCloseable {
             return true;
         });
         return Boolean.TRUE.equals(result);
+    }
+
+    /**
+     * 置信度衰减：对空闲超过 1 天的 active 知识点按置信度半衰期衰减（下限 0.05），并推进衰减锚点。
+     * 空闲锚点取 last_verified_at / decayed_at / created_at 的最大值，因此重复调用不会叠加衰减；
+     * confidenceHalfLifeDays&lt;=0 时关闭。
+     *
+     * @param now 当前时间（毫秒时间戳）
+     * @return 置信度实际发生变化的知识点数量
+     */
+    public synchronized int decayConfidence(long now) {
+        if (confidenceHalfLifeDays <= 0) {
+            return 0;
+        }
+        Integer changed = transactionTemplate.execute(status -> {
+            List<DecayRow> rows = jdbcTemplate.query(
+                    "SELECT id, scope, confidence, created_at, last_verified_at, decayed_at FROM chunk "
+                            + "WHERE status = 'active' ORDER BY id",
+                    (rs, rowNum) -> new DecayRow(rs.getLong(1), rs.getString(2), rs.getDouble(3), rs.getLong(4),
+                            nullableLong(rs, 5), nullableLong(rs, 6)));
+            long halfLifeMillis = confidenceHalfLifeDays * MILLIS_PER_DAY;
+            int affected = 0;
+            for (DecayRow row : rows) {
+                long anchor = row.createdAt();
+                if (row.lastVerifiedAt() != null) {
+                    anchor = Math.max(anchor, row.lastVerifiedAt());
+                }
+                if (row.decayedAt() != null) {
+                    anchor = Math.max(anchor, row.decayedAt());
+                }
+                long idleMillis = now - anchor;
+                if (idleMillis < MILLIS_PER_DAY) {
+                    continue;
+                }
+                double factor = Math.pow(0.5d, (double) idleMillis / halfLifeMillis);
+                double next = Math.max(MIN_CONFIDENCE, Math.round(row.confidence() * factor * 10000d) / 10000d);
+                jdbcTemplate.update("UPDATE chunk SET confidence = ?, decayed_at = ? WHERE id = ?",
+                        next, now, row.id());
+                if (next < row.confidence()) {
+                    affected++;
+                    recordEvent(row.scope(), ACTOR_SYSTEM, ACTION_CONFIDENCE_DECAYED, "chunk",
+                            String.valueOf(row.id()), payload("confidence", next, "decayedAt", now,
+                                    "idleDays", idleMillis / MILLIS_PER_DAY));
+                }
+            }
+            return affected;
+        });
+        return changed == null ? 0 : changed;
+    }
+
+    /**
+     * 文档当前平均置信度：取该文档 active/expired 知识点的置信度均值，无知识点时回退 defaultConfidence。
+     *
+     * @param docId 文档主键
+     * @return 平均置信度（0~1）
+     */
+    private double documentConfidence(long docId) {
+        Double avg = jdbcTemplate.query(
+                "SELECT AVG(confidence) FROM chunk WHERE doc_id = ? AND status IN ('active', 'expired')",
+                (rs, rowNum) -> {
+                    double value = rs.getDouble(1);
+                    return rs.wasNull() ? null : value;
+                }, docId).stream().findFirst().orElse(null);
+        return avg == null ? clampProbability(defaultConfidence) : clampProbability(avg);
     }
 
     /**
@@ -861,7 +945,8 @@ public class KnowledgeMemoryService implements AutoCloseable {
                         String.valueOf(existingSummary.id()),
                         payload("docKey", summaryDocKey, "reason", "recompacted"));
             }
-            Long validTo = resolveValidTo(SOURCE_COMPACT, now);
+            double summaryConfidence = resolveInitialConfidence(SOURCE_COMPACT, summary);
+            Long validTo = resolveValidTo(SOURCE_COMPACT, summaryConfidence, now);
             long summaryDocId = insertDoc(effectiveScope, summaryDocKey, summary, MemorySupport.sha256(summary), SOURCE_COMPACT,
                     sourceDoc.docTime(), now, validTo, STATUS_ACTIVE);
             List<ChunkPiece> pieces = splitIntoChunks(summary);
@@ -870,7 +955,7 @@ public class KnowledgeMemoryService implements AutoCloseable {
             List<Long> summaryChunkIds = new ArrayList<>(pieces.size());
             for (int i = 0; i < pieces.size(); i++) {
                 long chunkId = insertChunk(effectiveScope, summaryDocId, summaryDocKey, i, pieces.get(i), STATUS_ACTIVE,
-                        null, false, summaryAuthority, validTo, now);
+                        null, false, summaryAuthority, summaryConfidence, validTo, now);
                 summaryChunkIds.add(chunkId);
                 putVector(chunkId, vectors.get(i));
                 jdbcTemplate.update("INSERT INTO chunk_fts(rowid, text) VALUES (?, ?)",
@@ -1302,7 +1387,8 @@ public class KnowledgeMemoryService implements AutoCloseable {
         List<float[]> vectors = embedPieces(pieces);
         List<String> declaredSupersedes = parseSupersedes(content);
         long now = System.currentTimeMillis();
-        Long validTo = resolveValidTo(source, now);
+        double docConfidence = resolveInitialConfidence(source, content);
+        Long validTo = resolveValidTo(source, docConfidence, now);
         transactionTemplate.executeWithoutResult(status -> {
             if (existing != null && existing.docTime() > docTime) {
                 // 同 scope 同 docKey 的旧时间文档后到：只保存为历史，不影响现有有效知识
@@ -1311,7 +1397,7 @@ public class KnowledgeMemoryService implements AutoCloseable {
                 List<Long> staleChunkIds = new ArrayList<>(pieces.size());
                 for (int i = 0; i < pieces.size(); i++) {
                     long staleChunkId = insertChunk(scope, staleDocId, docKey, i, pieces.get(i), STATUS_SUPERSEDED,
-                            null, false, authority, validTo, now);
+                            null, false, authority, docConfidence, validTo, now);
                     staleChunkIds.add(staleChunkId);
                 }
                 graphStore.linkEntitiesFromContent(scope, content, staleChunkIds, docKey);
@@ -1348,7 +1434,7 @@ public class KnowledgeMemoryService implements AutoCloseable {
                 String chunkStatus = decision.newStale() ? STATUS_SUPERSEDED : STATUS_ACTIVE;
                 boolean conflict = !decision.suspects().isEmpty();
                 long chunkId = insertChunk(scope, docId, docKey, i, pieces.get(i), chunkStatus,
-                        decision.supersededBy(), conflict, authority, validTo, now);
+                        decision.supersededBy(), conflict, authority, docConfidence, validTo, now);
                 newChunkIds.add(chunkId);
             }
             Set<Long> conflictFlagChunks = new HashSet<>();
@@ -1440,11 +1526,12 @@ public class KnowledgeMemoryService implements AutoCloseable {
     }
 
     private long insertChunk(String scope, long docId, String docKey, int ordinal, ChunkPiece piece, String status,
-                             Long supersededBy, boolean conflict, double authority, Long validTo, long now) {
+                             Long supersededBy, boolean conflict, double authority, double confidence,
+                             Long validTo, long now) {
         List<Long> ids = jdbcTemplate.query(
                 "INSERT INTO chunk(doc_id, scope, doc_key, ordinal, start_offset, end_offset, line_start, line_end, "
-                        + "text, text_hash, status, superseded_by, suspect_conflict, authority, valid_to, created_at) "
-                        + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+                        + "text, text_hash, status, superseded_by, suspect_conflict, authority, confidence, valid_to, "
+                        + "created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
                 ps -> {
                     ps.setLong(1, docId);
                     ps.setString(2, scope);
@@ -1464,12 +1551,13 @@ public class KnowledgeMemoryService implements AutoCloseable {
                     }
                     ps.setInt(13, conflict ? 1 : 0);
                     ps.setDouble(14, authority);
+                    ps.setDouble(15, confidence);
                     if (validTo == null) {
-                        ps.setNull(15, java.sql.Types.INTEGER);
+                        ps.setNull(16, java.sql.Types.INTEGER);
                     } else {
-                        ps.setLong(15, validTo);
+                        ps.setLong(16, validTo);
                     }
-                    ps.setLong(16, now);
+                    ps.setLong(17, now);
                 },
                 (rs, rowNum) -> rs.getLong(1));
         if (ids.isEmpty()) {
@@ -1543,7 +1631,9 @@ public class KnowledgeMemoryService implements AutoCloseable {
         long now = System.currentTimeMillis();
         List<Long> candidateIds = findCandidateIds(scope, piece.text(), vector, now);
         List<Long> supersedeIds = new ArrayList<>();
-        List<SuspectMatch> suspects = new ArrayList<>();
+        SuspectMatch bestSuspect = null;
+        double bestSuspectTextSim = -1.0d;
+        double bestSuspectVecSim = -1.0d;
         OldChunk bestNewer = null;
         Set<String> pieceShingles = TextSupport.textShingles(piece.text());
         for (Long candidateId : candidateIds) {
@@ -1563,16 +1653,20 @@ public class KnowledgeMemoryService implements AutoCloseable {
                     supersedeIds.add(old.id());
                 }
             } else if (textSim >= matchLowThreshold || vecSim >= VECTOR_LOW_THRESHOLD) {
-                boolean exists = suspects.stream().anyMatch(suspect -> suspect.chunkId() == old.id());
-                if (!exists) {
-                    suspects.add(new SuspectMatch(old.id(),
-                            String.format(Locale.ROOT, "textSim=%.3f;vecSim=%.3f", textSim, vecSim)));
+                // 一条新知识点只能是对一个旧结论的改写，其余兄弟候选只是「邻居」：只保留最相似的一条，避免一对多噪声
+                if (bestSuspect == null || textSim > bestSuspectTextSim
+                        || (textSim == bestSuspectTextSim && vecSim > bestSuspectVecSim)) {
+                    bestSuspect = new SuspectMatch(old.id(),
+                            String.format(Locale.ROOT, "textSim=%.3f;vecSim=%.3f", textSim, vecSim));
+                    bestSuspectTextSim = textSim;
+                    bestSuspectVecSim = vecSim;
                 }
             }
         }
         if (bestNewer != null) {
             return new MatchDecision(true, bestNewer.id(), List.of(), List.of());
         }
+        List<SuspectMatch> suspects = bestSuspect == null ? List.of() : List.of(bestSuspect);
         return new MatchDecision(false, null, supersedeIds, suspects);
     }
 
@@ -1745,6 +1839,33 @@ public class KnowledgeMemoryService implements AutoCloseable {
         return sb.toString();
     }
 
+    /**
+     * 图谱扩展候选打分：以当前最佳种子分按 {@code GRAPH_EXPANSION_DECAY} 打折，并按相关度顺序轻微递减。
+     * 单路 RRF 分与「直接命中（向量+FTS 双路）」不同量纲，直接累加 RRF 会被永远压在后面（图谱扩展形同失效）；
+     * 用「最佳种子分 × 衰减」可保证图谱命中弱于直接命中，但强于弱直接命中。
+     *
+     * @param scores   得分表（就地更新）
+     * @param extraIds 图谱扩展出来的新候选主键（已按相关度排序）
+     * @param limit    候选上限（用于按序衰减）
+     */
+    private void accumulateGraphScores(Map<Long, Double> scores, List<Long> extraIds, int limit) {
+        if (extraIds.isEmpty()) {
+            return;
+        }
+        double bestSeed = 0.0d;
+        for (double value : scores.values()) {
+            bestSeed = Math.max(bestSeed, value);
+        }
+        double base = bestSeed * GRAPH_EXPANSION_DECAY;
+        if (base <= 0.0d) {
+            return;
+        }
+        for (int i = 0; i < extraIds.size(); i++) {
+            double decay = Math.pow(GRAPH_RANK_DECAY, Math.min(i, limit));
+            scores.put(extraIds.get(i), base * decay);
+        }
+    }
+
     private static void accumulateRrf(Map<Long, Double> scores, List<Long> ids) {
         for (int i = 0; i < ids.size(); i++) {
             scores.merge(ids.get(i), 1.0 / (RRF_K + i + 1), Double::sum);
@@ -1762,7 +1883,7 @@ public class KnowledgeMemoryService implements AutoCloseable {
     /**
      * 计算入库有效期：source 精确匹配 ttlBySource 优先，否则回退 defaultTtlDays；<=0 表示不过期。
      */
-    private Long resolveValidTo(String source, long now) {
+    private Long resolveValidTo(String source, double confidence, long now) {
         int ttlDays = defaultTtlDays;
         if (source != null && ttlBySource.containsKey(source)) {
             Integer configured = ttlBySource.get(source);
@@ -1770,7 +1891,103 @@ public class KnowledgeMemoryService implements AutoCloseable {
                 ttlDays = configured;
             }
         }
-        return ttlDays > 0 ? now + ttlDays * MILLIS_PER_DAY : null;
+        if (ttlDays <= 0) {
+            return null;
+        }
+        return now + effectiveTtlDays(ttlDays, confidence) * MILLIS_PER_DAY;
+    }
+
+    /**
+     * 有效期天数按置信度缩放：高置信度拿满额 TTL，低置信度更早过期（confidence=1.0 时与原值一致，最小 1 天）。
+     *
+     * @param baseTtlDays 基础有效期天数（大于 0）
+     * @param confidence  置信度（0~1，超出范围裁剪）
+     * @return 生效的有效期天数
+     */
+    private static long effectiveTtlDays(int baseTtlDays, double confidence) {
+        double clamped = clampProbability(confidence);
+        return Math.max(1L, Math.round(baseTtlDays * clamped));
+    }
+
+    /**
+     * 解析入库初始置信度：frontmatter {@code confidence} 优先，其次按 source 精确匹配 confidenceBySource，
+     * 最后回退 defaultConfidence（默认 1.0）。
+     *
+     * @param source  来源说明，可为 null
+     * @param content 归一化后的文档全文
+     * @return 置信度（0~1）
+     */
+    private double resolveInitialConfidence(String source, String content) {
+        Double declared = parseFrontmatterConfidence(content);
+        if (declared != null) {
+            return declared;
+        }
+        if (source != null && confidenceBySource.containsKey(source)) {
+            Double configured = confidenceBySource.get(source);
+            if (configured != null && !Double.isNaN(configured) && !Double.isInfinite(configured)) {
+                return clampProbability(configured);
+            }
+        }
+        return clampProbability(defaultConfidence);
+    }
+
+    /**
+     * 解析 frontmatter 中的 confidence：缺失或无法解析返回 null，越界裁剪到 [0,1]。
+     *
+     * @param content 归一化后的文档全文
+     * @return 置信度，未声明时返回 null
+     */
+    private static Double parseFrontmatterConfidence(String content) {
+        String block = extractFrontmatterBlock(content);
+        if (block == null) {
+            return null;
+        }
+        for (String line : block.split("\n")) {
+            int colon = line.indexOf(':');
+            if (colon <= 0) {
+                continue;
+            }
+            if (!"confidence".equalsIgnoreCase(line.substring(0, colon).trim())) {
+                continue;
+            }
+            String value = line.substring(colon + 1).trim();
+            if (value.length() >= 2) {
+                char first = value.charAt(0);
+                char last = value.charAt(value.length() - 1);
+                if ((first == '"' && last == '"') || (first == '\'' && last == '\'')) {
+                    value = value.substring(1, value.length() - 1).trim();
+                }
+            }
+            try {
+                double parsed = Double.parseDouble(value);
+                if (Double.isNaN(parsed) || Double.isInfinite(parsed)) {
+                    return null;
+                }
+                return clampProbability(parsed);
+            } catch (NumberFormatException ignored) {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    private static Long nullableLong(java.sql.ResultSet rs, int index) throws SQLException {
+        long value = rs.getLong(index);
+        return rs.wasNull() ? null : value;
+    }
+
+    private static double clampProbability(double value) {
+        if (Double.isNaN(value) || Double.isInfinite(value)) {
+            return 1.0d;
+        }
+        return Math.max(0.0d, Math.min(1.0d, value));
+    }
+
+    private static double requireProbability(double value, String name) {
+        if (Double.isNaN(value) || Double.isInfinite(value) || value < 0.0d || value > 1.0d) {
+            throw new IllegalArgumentException(name + " 必须在 [0,1] 范围内");
+        }
+        return value;
     }
 
     /**
@@ -2320,6 +2537,20 @@ public class KnowledgeMemoryService implements AutoCloseable {
      * @param scope      所属作用域
      * @param confidence 当前置信度
      */
+    /**
+     * 置信度衰减扫描行。
+     *
+     * @param id             知识点主键
+     * @param scope          作用域
+     * @param confidence     当前置信度
+     * @param createdAt      创建时间
+     * @param lastVerifiedAt 最近确认时间，可为 null
+     * @param decayedAt      最近一次衰减时间，可为 null
+     */
+    private record DecayRow(long id, String scope, double confidence, long createdAt,
+                            Long lastVerifiedAt, Long decayedAt) {
+    }
+
     private record ChunkConfirmRow(long id, String scope, double confidence) {
     }
 

@@ -45,6 +45,22 @@ public class KnowledgeMemoryProperties {
     private Map<String, Integer> ttlBySource = new LinkedHashMap<>();
 
     /**
+     * 默认置信度（0~1）：入库时 frontmatter 未声明 confidence 且未命中 confidenceBySource 时使用。
+     * 默认 1.0 保持存量行为不变；生产可按来源区分（如官方文档 0.9、模型推断 0.5）
+     */
+    private double defaultConfidence = 1.0d;
+
+    /**
+     * 按来源精确匹配的初始置信度：key 为 source，value 为 0~1；未匹配回退 defaultConfidence
+     */
+    private Map<String, Double> confidenceBySource = new LinkedHashMap<>();
+
+    /**
+     * 置信度衰减半衰期（天）：超过该时长未被确认的知识点置信度按半衰衰减；小于等于 0 表示关闭衰减
+     */
+    private int confidenceHalfLifeDays = 180;
+
+    /**
      * 判定同一结论的高置信度文本相似度阈值（词元 3-gram Jaccard），默认 0.35
      */
     private double matchHighThreshold = 0.35;
